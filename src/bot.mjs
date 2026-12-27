@@ -14,11 +14,14 @@ import {
   DEFAULT_RISK_CONFIG,
   allocateRiskBudgetedEntries,
   assertPredictionOrderSafe,
+  assertSafeToCancelRaceOrder,
+  computeMidValuedEquity,
   evaluateProtectiveStops,
   evaluateUtcDailySplitGuard,
   isProtectedBindOrder,
   loadPersistedBotState,
   savePersistedBotState,
+  selectStaleRaceOrdersToCancel,
 } from './risk.mjs';
 import { buildRankedSignals, evaluateAlphaExits } from './signals.mjs';
 
@@ -75,8 +78,10 @@ export async function runCycle(runtime) {
     throw new Error(`Invalid account equity: ${account.equity}`);
   }
 
-  // Verify resting mf1: bind order remains untouched and ignore any non-prediction holdings
-  const bindOrdersCount = (openOrdersPage.items ?? []).filter((o) => isProtectedBindOrder(o)).length;
+  // Verify resting mf1: bind order remains untouched and classify open prediction race orders
+  const openOrders = openOrdersPage.items ?? [];
+  const bindOrdersCount = openOrders.filter((o) => isProtectedBindOrder(o)).length;
+  const openPredictionOrders = openOrders.filter((o) => !isProtectedBindOrder(o) && o.asset_class === 'prediction');
 
   const positionsBySymbol = new Map();
   for (const p of posPage.items ?? []) {
@@ -95,19 +100,57 @@ export async function runCycle(runtime) {
     }
   }
 
-  // 1) Evaluate UTC calendar-day split hard stop (-0.70%) & 4-tier profit-lock ratchet
-  const splitGuard = evaluateUtcDailySplitGuard(botState, equity, Date.now(), riskConfig);
-
-  // 2) Live predicted.gg prediction contract discovery + Polymarket Gamma/CLOB orderbook enrichment
+  // 1) Live predicted.gg prediction contract discovery + Polymarket Gamma/CLOB orderbook enrichment
   const universe = await discoverOpenPredictionUniverse({
     baseUrl,
     apiKey,
     ringBuffer: botState.ringBuffer,
-    maxSpread: 0.025,
+    maxSpread: 0.015,
     maxGammaPages: 12,
   });
 
-  // 3) Protective stops & alpha exits on existing prediction positions
+  // 2) Compute true mid-valued equity & evaluate two-stage UTC calendar-day split guard
+  const midEquity = computeMidValuedEquity(equity, positionsBySymbol, universe.contractsBySymbol);
+  const splitGuard = evaluateUtcDailySplitGuard(botState, equity, Date.now(), riskConfig, midEquity);
+
+  // 3) Cancel/refresh stale (>=15m or drifted >=0.4c behind bid after 3m) unfilled race limit orders (triple-locked against mf1: bind order)
+  const staleOrders = selectStaleRaceOrdersToCancel(
+    openPredictionOrders,
+    Date.now(),
+    riskConfig,
+    !splitGuard.allowNewEntries,
+    universe.contractsBySymbol,
+  );
+  const cancelledOrderIds = new Set();
+  for (const stale of staleOrders) {
+    assertSafeToCancelRaceOrder({
+      id: stale.id,
+      client_order_id: stale.client_order_id,
+      symbol: stale.symbol,
+      asset_class: 'prediction',
+    });
+    if (dryRun) {
+      console.log(`  [DRY-RUN CANCEL] ${stale.id} (${stale.symbol} age=${stale.ageSec}s)`);
+      cancelledOrderIds.add(stale.id);
+      continue;
+    }
+    try {
+      await predictedApiJson(baseUrl, apiKey, `/v1/orders/${encodeURIComponent(stale.id)}`, { method: 'DELETE' });
+      cancelledOrderIds.add(stale.id);
+      console.log(`  [CANCEL STALE] ${stale.id} (${stale.symbol} age=${stale.ageSec}s)`);
+    } catch (err) {
+      console.warn(`  [CANCEL SKIPPED] ${stale.id}: ${err.message}`);
+    }
+  }
+
+  const remainingOpenBuys = openPredictionOrders.filter(
+    (o) => o.side === 'buy' && !cancelledOrderIds.has(o.id),
+  );
+  const symbolsWithOpenSell = new Set(
+    openPredictionOrders.filter((o) => o.side === 'sell' && !cancelledOrderIds.has(o.id)).map((o) => String(o.symbol)),
+  );
+
+  // 4) Protective mid-price stops & disciplined bid-limit profit harvest on existing prediction positions
   const protectiveExits = evaluateProtectiveStops({
     positionsBySymbol,
     contractsBySymbol: universe.contractsBySymbol,
@@ -115,7 +158,7 @@ export async function runCycle(runtime) {
     liquidateDirectional: splitGuard.liquidateDirectional,
     haltReason: splitGuard.haltReason,
     config: riskConfig,
-  });
+  }).filter((e) => !symbolsWithOpenSell.has(e.symbol));
 
   const exitedSymbols = new Set(protectiveExits.map((e) => e.symbol));
   const alphaExits = splitGuard.liquidateDirectional
@@ -125,7 +168,7 @@ export async function runCycle(runtime) {
         contractsBySymbol: universe.contractsBySymbol,
         eventPairs: universe.eventPairs,
         positionMeta: botState.positionsMeta,
-      }).filter((e) => !exitedSymbols.has(e.symbol));
+      }).filter((e) => !exitedSymbols.has(e.symbol) && !symbolsWithOpenSell.has(e.symbol));
 
   const allExits = [...protectiveExits, ...alphaExits];
 
@@ -151,38 +194,41 @@ export async function runCycle(runtime) {
     equity,
     cash: projectedCash,
     positionsBySymbol: postExitPositions,
+    openRaceBuyOrders: remainingOpenBuys,
     contractsBySymbol: universe.contractsBySymbol,
     allowNewEntries: splitGuard.allowNewEntries,
     config: riskConfig,
   });
 
   console.log(
-    `[${nowIso}] mode=${dryRun ? 'DRY-RUN' : 'LIVE'} equity=$${equity.toFixed(2)} cash=$${cash.toFixed(2)} ` +
-      `utcDay=${splitGuard.utcDay} dayRet=${(splitGuard.dayReturn * 100).toFixed(2)}% tier=${splitGuard.activeRatchetTier} ` +
-      `bindProtected=${bindOrdersCount} universe=${universe.stats.eligibleTightSpread}/${universe.stats.totalOpenInstruments} ` +
-      `pairs=${universe.stats.pairedBinaryMarkets} signals(A=${counts.pillarA},B=${counts.pillarB},C=${counts.pillarC}) ` +
-      `exits=${allExits.length} entries=${allocation.approvedOrders.length}`,
+    `[${nowIso}] mode=${dryRun ? 'DRY-RUN' : 'LIVE'} markEq=$${equity.toFixed(2)} midEq=$${midEquity.toFixed(2)} cash=$${cash.toFixed(2)} ` +
+      `utcDay=${splitGuard.utcDay} markRet=${(splitGuard.dayReturn * 100).toFixed(2)}% midRet=${(splitGuard.dayMidReturn * 100).toFixed(2)}% ` +
+      `tier=${splitGuard.activeRatchetTier} bindProtected=${bindOrdersCount} openBuys=${remainingOpenBuys.length} ` +
+      `universe=${universe.stats.eligibleTightSpread}/${universe.stats.totalOpenInstruments} pairs=${universe.stats.pairedBinaryMarkets} ` +
+      `signals(A=${counts.pillarA},B=${counts.pillarB},C=${counts.pillarC}) exits=${allExits.length} entries=${allocation.approvedOrders.length}`,
   );
 
   let ordersSubmitted = 0;
 
-  // Execute exits first to free cash and reduce risk immediately
+  // Execute exits via limit-at-bid (or market only if book missing)
   for (const ex of allExits) {
     const previewSeq = botState.seq + 1;
     const previewId = `mf1.${commit8}.${previewSeq}`;
+    const useLimit = ex.orderType === 'limit' && ex.limitPriceText;
     const req = {
       client_order_id: previewId,
       symbol: ex.symbol,
       asset_class: 'prediction',
       side: 'sell',
-      type: 'market',
+      type: useLimit ? 'limit' : 'market',
       qty: String(ex.qtyText),
+      ...(useLimit ? { limit_price: String(ex.limitPriceText) } : {}),
       time_in_force: 'gtc',
     };
     assertPredictionOrderSafe(req, commit8, dryRun);
 
     if (dryRun) {
-      console.log(`  [DRY-RUN EXIT] SELL ${req.qty} ${req.symbol} reason=${ex.reason}`);
+      console.log(`  [DRY-RUN EXIT] SELL ${req.qty} ${req.symbol} ${useLimit ? `@ ${req.limit_price}` : '(mkt)'} reason=${ex.reason}`);
       continue;
     }
 
@@ -195,31 +241,33 @@ export async function runCycle(runtime) {
       ordersSubmitted += 1;
       delete botState.positionsMeta[ex.symbol];
       console.log(
-        `  [EXIT] SELL ${req.qty} ${req.symbol} id=${req.client_order_id} order=${accepted.receipt?.order_id ?? ''} reason=${ex.reason}`,
+        `  [EXIT] SELL ${req.qty} ${req.symbol} ${useLimit ? `@ ${req.limit_price}` : '(mkt)'} id=${req.client_order_id} order=${accepted.receipt?.order_id ?? ''} reason=${ex.reason}`,
       );
     } catch (err) {
       console.error(`  [EXIT REFUSED] ${req.symbol}: ${err.message}`);
     }
   }
 
-  // Execute risk-approved entries
+  // Execute risk-approved passive maker / ultra-tight GTC limit entries
   for (const entry of allocation.approvedOrders) {
     const previewSeq = botState.seq + 1;
     const previewId = `mf1.${commit8}.${previewSeq}`;
+    const useLimit = entry.orderType === 'limit' && entry.limitPriceText;
     const req = {
       client_order_id: previewId,
       symbol: entry.symbol,
       asset_class: 'prediction',
       side: 'buy',
-      type: 'market',
+      type: useLimit ? 'limit' : 'market',
       qty: String(entry.qty),
+      ...(useLimit ? { limit_price: String(entry.limitPriceText) } : {}),
       time_in_force: 'gtc',
     };
     assertPredictionOrderSafe(req, commit8, dryRun);
 
     if (dryRun) {
       console.log(
-        `  [DRY-RUN ENTRY] [${entry.pillar}] BUY ${req.qty} ${req.symbol} (~$${entry.estimatedUsd.toFixed(2)}) | ${entry.rationale}`,
+        `  [DRY-RUN ENTRY] [${entry.pillar}:${entry.executionStyle}] BUY ${req.qty} ${req.symbol} @ ${req.limit_price ?? 'mkt'} (~$${entry.estimatedUsd.toFixed(2)}) | ${entry.rationale}`,
       );
       continue;
     }
@@ -233,12 +281,13 @@ export async function runCycle(runtime) {
       ordersSubmitted += 1;
       botState.positionsMeta[entry.symbol] = {
         pillar: entry.pillar,
+        executionStyle: entry.executionStyle,
         entryPrice: entry.entryPriceRef,
         peakBid: entry.entryPriceRef,
         openedAt: nowIso,
       };
       console.log(
-        `  [ENTRY] [${entry.pillar}] BUY ${req.qty} ${req.symbol} (~$${entry.estimatedUsd.toFixed(2)}) id=${req.client_order_id} order=${accepted.receipt?.order_id ?? ''}`,
+        `  [ENTRY] [${entry.pillar}:${entry.executionStyle}] BUY ${req.qty} ${req.symbol} @ ${req.limit_price ?? 'mkt'} (~$${entry.estimatedUsd.toFixed(2)}) id=${req.client_order_id} order=${accepted.receipt?.order_id ?? ''}`,
       );
     } catch (err) {
       console.error(`  [ENTRY REFUSED] ${req.symbol}: ${err.message}`);
@@ -287,7 +336,7 @@ async function main() {
   };
 
   console.log(
-    `Bayes Event Arb engine initialized (mode=${flags.dryRun ? 'DRY-RUN (0 orders sent)' : `LIVE commit8=${commit8}`}, poll=${pollSec}s)`,
+    `Bayes Convergence Maker v2 initialized (mode=${flags.dryRun ? 'DRY-RUN (0 orders sent)' : `LIVE commit8=${commit8}`}, poll=${pollSec}s)`,
   );
 
   while (true) {

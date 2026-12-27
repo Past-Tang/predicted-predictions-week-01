@@ -7,7 +7,9 @@ import test from 'node:test';
 import { renderBayesianCrestPng } from '../src/avatar.mjs';
 import { computeBindNonce, validateBindDocument } from '../src/bind.mjs';
 import {
+  computeInsideSpreadMakerBuy,
   contractSymbol,
+  formatTickLimitPrice,
   isMarketTradableAndClean,
   maxBuyUsdWithinSlippage,
   parseClobOrderbook,
@@ -17,11 +19,14 @@ import {
 import {
   allocateRiskBudgetedEntries,
   assertPredictionOrderSafe,
+  assertSafeToCancelRaceOrder,
+  computeMidValuedEquity,
   evaluateProtectiveStops,
   evaluateUtcDailySplitGuard,
   isProtectedBindOrder,
   loadPersistedBotState,
   savePersistedBotState,
+  selectStaleRaceOrdersToCancel,
 } from '../src/risk.mjs';
 import {
   buildRankedSignals,
@@ -85,7 +90,7 @@ function makeSyntheticContract({
 
 test('Deterministic RFC4648 bind nonce & committed PREDICTED.json verification', () => {
   const raw = JSON.parse(readFileSync(new URL('../PREDICTED.json', import.meta.url), 'utf8'));
-  assert.equal(raw.handle, 'bayes-event-arb');
+  assert.equal(raw.handle, 'bayes-convergence-maker');
   assert.equal(raw.order.symbol, 'BTC-USD');
   assert.equal(raw.order.asset_class, 'crypto');
   assert.equal(raw.order.limit_price, '1');
@@ -208,16 +213,23 @@ test('Pillar A Binary Complement Arbitrage locks equal YES/NO shares & exits ear
     eventPairs: [{ ...pair, yes: richYes, no: richNo }],
   });
   assert.equal(exits.length, 2);
+  assert.equal(exits[0].orderType, 'limit');
+  assert.equal(exits[1].orderType, 'limit');
 });
 
-test('Pillar B Convergence Carry (YES & NO legs) and Pillar C CLOB Imbalance Momentum', () => {
+test('Pillar B Convergence Carry (passive maker & <=0.2c ultra-tight take) and Pillar C Passive Maker', () => {
+  // Inside-spread maker quote math: bid=0.932, ask=0.938 (spread=0.006) -> bid + 0.25*0.006 = 0.933
+  const q1 = computeInsideSpreadMakerBuy(0.932, 0.938, 0.001);
+  assert.equal(q1.priceText, '0.933');
+  assert.equal(formatTickLimitPrice(0.947, 0.001, 'nearest').priceText, '0.947');
+
   const noCarry = makeSyntheticContract({
     symbol: 'ALIEN_LANDING_2026_NO.POLYMARKET',
     side: 'NO',
     marketKey: 'ALIEN_LANDING_2026.POLYMARKET',
     eventId: 'evt_alien',
     bid: 0.932,
-    ask: 0.940,
+    ask: 0.938,
     bidSize: 5000,
     askSize: 3000,
     daysToEnd: 4,
@@ -225,10 +237,26 @@ test('Pillar B Convergence Carry (YES & NO legs) and Pillar C CLOB Imbalance Mom
     hourlyDrift: 0.002,
   });
   const carrySig = evaluateConvergenceCarry(noCarry, 100_000);
-  assert.ok(carrySig, 'Expected Pillar B to capture high-probability NO leg in [0.87, 0.975]');
+  assert.ok(carrySig, 'Expected Pillar B passive-maker convergence signal on <=0.008 spread');
   assert.equal(carrySig.pillar, 'B_CONVERGENCE_CARRY');
+  assert.equal(carrySig.executionStyle, 'PASSIVE_MAKER_LIMIT');
+  assert.equal(carrySig.limitPriceText, '0.933');
 
-  // Near-term (4d) carry ranks strictly ahead of distant (120d) carry and filters stagnant (>180d) contracts
+  // Ultra-tight <=0.002 spread in [0.93, 0.988] with resolution gain >= 6x spread crosses ask directly
+  const ultraTightCarry = makeSyntheticContract({
+    ...noCarry,
+    symbol: 'ULTRA_TIGHT_NO.POLYMARKET',
+    eventId: 'evt_ultra_tight',
+    bid: 0.945,
+    ask: 0.947,
+    daysToEnd: 5,
+  });
+  const ultraSig = evaluateConvergenceCarry(ultraTightCarry, 100_000);
+  assert.ok(ultraSig);
+  assert.equal(ultraSig.executionStyle, 'CROSS_ULTRA_TIGHT_ASK');
+  assert.equal(ultraSig.limitPriceText, '0.947');
+
+  // Near-term (4d) carry ranks strictly ahead of distant (120d) carry and filters stagnant (>150d) contracts
   const mediumDatedCarry = makeSyntheticContract({
     ...noCarry,
     symbol: 'DISTANT_120D_NO.POLYMARKET',
@@ -255,30 +283,33 @@ test('Pillar B Convergence Carry (YES & NO legs) and Pillar C CLOB Imbalance Mom
     marketKey: 'RATE_CUT_MARCH.POLYMARKET',
     eventId: 'evt_rate_march',
     bid: 0.540,
-    ask: 0.548,
+    ask: 0.545,
     bidSize: 6000,
     askSize: 1800,
     volume24hr: 150_000,
-    shortDrift: 0.009,
-    hourlyDrift: 0.015,
+    shortDrift: 0.006,
+    hourlyDrift: 0.012,
   });
   const momSig = evaluateImbalanceMomentum(momContract, 100_000);
-  assert.ok(momSig, 'Expected Pillar C momentum trigger on >= 1.65x bid depth imbalance + positive drift');
+  assert.ok(momSig, 'Expected Pillar C passive inside-spread maker signal on <=0.006 spread');
   assert.equal(momSig.pillar, 'C_IMBALANCE_MOMENTUM');
+  assert.equal(momSig.executionStyle, 'PASSIVE_MAKER_LIMIT');
+  assert.equal(momSig.limitPriceText, '0.541');
 });
 
-test('MPPM(gamma=10) Risk Guard: 25% cash buffer, 8% cap, -0.70% UTC hard stop, 4-tier ratchet & triple-lock', () => {
-  // Triple-lock checks
+test('MPPM(gamma=10) v2 Risk Guard: >=75% cash reserve, $2.5k/$3.5k caps, no bid-gap dump, 2-stage UTC guard & stale cancel triple-lock', () => {
+  // Triple-lock checks (submission + cancel)
   assert.equal(isProtectedBindOrder({ client_order_id: 'mf1:abcd', symbol: 'BTC-USD', asset_class: 'crypto' }), true);
   assert.throws(() =>
-    assertPredictionOrderSafe(
-      { client_order_id: 'mf1.deadbeef.1', symbol: 'BTC-USD', asset_class: 'crypto', side: 'buy' },
-      'deadbeef',
-    ),
+    assertSafeToCancelRaceOrder({ id: 'ord_bind', client_order_id: 'mf1:abcd', symbol: 'BTC-USD', asset_class: 'crypto' }),
+  );
+  assert.equal(
+    assertSafeToCancelRaceOrder({ id: 'ord_race', client_order_id: 'mf1.deadbeef.9', symbol: 'FED_YES.POLYMARKET', asset_class: 'prediction' }),
+    true,
   );
   assert.throws(() =>
     assertPredictionOrderSafe(
-      { client_order_id: 'untagged-1', symbol: 'FED_YES.POLYMARKET', asset_class: 'prediction', side: 'buy' },
+      { client_order_id: 'mf1.deadbeef.1', symbol: 'BTC-USD', asset_class: 'crypto', side: 'buy' },
       'deadbeef',
     ),
   );
@@ -290,74 +321,118 @@ test('MPPM(gamma=10) Risk Guard: 25% cash buffer, 8% cap, -0.70% UTC hard stop, 
     true,
   );
 
-  // 4-Tier UTC Profit-Lock Ratchet & persistence
-  const tmp = mkdtempSync(join(tmpdir(), 'pred-risk-'));
+  // Stale 15-minute unfilled race order & 3-minute price-drift refresh selection skips mf1: bind order permanently
+  const nowRef = Date.parse('2026-12-28T01:00:00Z');
+  const driftedContract = makeSyntheticContract({ symbol: 'FED_YES.POLYMARKET', bid: 0.925, ask: 0.928 });
+  const stalePicked = selectStaleRaceOrdersToCancel(
+    [
+      { id: 'ord_bind', client_order_id: 'mf1:pr5tq5kflaqxbpz3j2i7gscgd2mslvkazuxqotx7', symbol: 'BTC-USD', asset_class: 'crypto', side: 'buy', accepted_at: '2026-12-27T16:52:47Z' },
+      { id: 'ord_drifted', client_order_id: 'mf1.deadbeef.10', symbol: 'FED_YES.POLYMARKET', asset_class: 'prediction', side: 'buy', limit_price: '0.918', accepted_at: '2026-12-28T00:55:00Z' },
+      { id: 'ord_stale', client_order_id: 'mf1.deadbeef.11', symbol: 'CUBA_NO.POLYMARKET', asset_class: 'prediction', side: 'buy', limit_price: '0.940', accepted_at: '2026-12-28T00:40:00Z' },
+    ],
+    nowRef,
+    undefined,
+    false,
+    new Map([['FED_YES.POLYMARKET', driftedContract]]),
+  );
+  assert.equal(stalePicked.length, 2);
+  assert.equal(stalePicked[0].reason, 'price_drift_refresh');
+  assert.equal(stalePicked[1].reason, 'stale_15m_timeout');
+
+  // Two-stage UTC split protection & early green-split profit-lock ratchet (+0.22%->+0.10%, +0.45%->+0.28%, +0.80%->+0.55%)
+  const tmp = mkdtempSync(join(tmpdir(), 'pred-risk-v2-'));
   try {
     const stateFile = join(tmp, 'state.json');
     const state = loadPersistedBotState(stateFile);
-    const nowMs = Date.parse('2026-12-27T10:00:00Z');
+    const nowMs = Date.parse('2026-12-28T02:00:00Z');
 
-    let g = evaluateUtcDailySplitGuard(state, 100_000, nowMs);
+    let g = evaluateUtcDailySplitGuard(state, 100_000, nowMs, undefined, 100_000);
     assert.equal(g.allowNewEntries, true);
 
-    // Rally +1.60% -> activates Tier 2 (+1.45% trigger -> +0.95% locked floor)
-    g = evaluateUtcDailySplitGuard(state, 101_600, nowMs + 60_000);
+    // At -0.32% mark-at-bid equity while mid-valued equity is -0.05%: PAUSE NEW ENTRIES ONLY (NO market dump!)
+    g = evaluateUtcDailySplitGuard(state, 99_680, nowMs + 30_000, undefined, 99_950);
+    assert.equal(g.allowNewEntries, false);
+    assert.equal(g.liquidateDirectional, false);
+
+    // Next UTC day resets cleanly; rally +0.48% mark-at-bid -> activates Tier 2 (+0.45% -> lock +0.28% floor)
+    g = evaluateUtcDailySplitGuard(state, 100_000, Date.parse('2026-12-29T00:05:00Z'), undefined, 100_000);
+    assert.equal(g.allowNewEntries, true);
+    g = evaluateUtcDailySplitGuard(state, 100_480, Date.parse('2026-12-29T01:00:00Z'), undefined, 100_520);
     assert.equal(g.activeRatchetTier, 2);
-    assert.equal(g.lockedFloorReturn, 0.0095);
-    assert.equal(g.allowNewEntries, true);
+    assert.equal(g.lockedFloorReturn, 0.0028);
 
-    // Retrace to +0.90% (below +0.95% floor) -> locks profit for the UTC split!
-    g = evaluateUtcDailySplitGuard(state, 100_900, nowMs + 120_000);
+    // Retrace to +0.26% mark-at-bid -> harvests locked green split!
+    g = evaluateUtcDailySplitGuard(state, 100_260, Date.parse('2026-12-29T02:00:00Z'), undefined, 100_300);
     assert.equal(g.allowNewEntries, false);
     assert.equal(g.liquidateDirectional, true);
 
     savePersistedBotState(stateFile, state);
     const reloaded = loadPersistedBotState(stateFile);
     assert.equal(reloaded.activeRatchetTier, 2);
-    assert.equal(reloaded.haltedForUtcDay, true);
 
-    // Next UTC day resets split guard cleanly
-    const nextDayG = evaluateUtcDailySplitGuard(reloaded, 100_900, Date.parse('2026-12-28T00:01:00Z'));
-    assert.equal(nextDayG.allowNewEntries, true);
-    assert.equal(nextDayG.activeRatchetTier, 0);
-
-    // -0.70% UTC Daily Hard Stop check
-    const stopG = evaluateUtcDailySplitGuard(reloaded, 100_900 * (1 - 0.0075), Date.parse('2026-12-28T02:00:00Z'));
-    assert.equal(stopG.allowNewEntries, false);
-    assert.equal(stopG.liquidateDirectional, true);
+    // True mid-valued drawdown <= -0.60% triggers emergency close
+    const emergencyState = loadPersistedBotState('');
+    evaluateUtcDailySplitGuard(emergencyState, 100_000, Date.parse('2026-12-30T00:01:00Z'), undefined, 100_000);
+    const emG = evaluateUtcDailySplitGuard(emergencyState, 99_300, Date.parse('2026-12-30T02:00:00Z'), undefined, 99_380);
+    assert.equal(emG.liquidateDirectional, true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 
-  // Cash buffer (>= 25% USD cash) & per-position -8% stop-loss
-  const c1 = makeSyntheticContract({ symbol: 'MKT1_YES.POLYMARKET', eventId: 'e1', bid: 0.90, ask: 0.91 });
-  const contractsBySymbol = new Map([[c1.symbol, c1]]);
-  const { ranked } = buildRankedSignals({ contracts: [c1], eventPairs: [], equity: 100_000 });
+  // >= 75% USD cash reserve & $3,500 per-cycle staggered cap
+  const c1 = makeSyntheticContract({ symbol: 'MKT1_NO.POLYMARKET', side: 'NO', eventId: 'e1', bid: 0.941, ask: 0.943 });
+  const c2 = makeSyntheticContract({ symbol: 'MKT2_NO.POLYMARKET', side: 'NO', eventId: 'e2', bid: 0.935, ask: 0.939 });
+  const c3 = makeSyntheticContract({ symbol: 'MKT3_NO.POLYMARKET', side: 'NO', eventId: 'e3', bid: 0.920, ask: 0.925 });
+  const contractsBySymbol = new Map([[c1.symbol, c1], [c2.symbol, c2], [c3.symbol, c3]]);
+  const { ranked } = buildRankedSignals({ contracts: [c1, c2, c3], eventPairs: [], equity: 100_000 });
+
+  // Cash at $74,800 (< 75% of $100,000 equity) -> 0 new buys allowed
   const allocBlocked = allocateRiskBudgetedEntries({
     rankedSignals: ranked,
     equity: 100_000,
-    cash: 24_500, // Below 25% reserve -> 0 new buys allowed
+    cash: 74_800,
     positionsBySymbol: new Map(),
     contractsBySymbol,
   });
   assert.equal(allocBlocked.approvedOrders.length, 0);
 
-  // Per-position -8% stop-loss triggers exit
-  const droppedContract = makeSyntheticContract({ symbol: 'MKT1_YES.POLYMARKET', eventId: 'e1', bid: 0.81, ask: 0.82 });
+  // Full $100,000 cash -> staggered slices strictly obey <= $1,500 per slice and <= $3,500 per cycle!
+  const allocStaggered = allocateRiskBudgetedEntries({
+    rankedSignals: ranked,
+    equity: 100_000,
+    cash: 100_000,
+    positionsBySymbol: new Map(),
+    contractsBySymbol,
+  });
+  const cycleCommitted = allocStaggered.approvedOrders.reduce((s, o) => s + o.estimatedUsd, 0);
+  assert.ok(cycleCommitted > 0 && cycleCommitted <= 3_500.01, `Expected <= $3,500 per cycle, got ${cycleCommitted}`);
+  for (const ord of allocStaggered.approvedOrders) {
+    assert.ok(ord.estimatedUsd <= 1_500.01);
+  }
+
+  // Pillar B ignores minor bid-ask mark gap (-0.8c) and ONLY stops on >= 4.5c real mid-probability break
+  const minorSpreadContract = makeSyntheticContract({ symbol: 'MKT1_NO.POLYMARKET', side: 'NO', eventId: 'e1', bid: 0.934, ask: 0.940 });
+  assert.equal(
+    evaluateProtectiveStops({
+      positionsBySymbol: new Map([['MKT1_NO.POLYMARKET', { symbol: 'MKT1_NO.POLYMARKET', asset_class: 'prediction', qty: 1000, qtyText: '1000', avgCost: 0.942, markPrice: 0.934 }]]),
+      contractsBySymbol: new Map([['MKT1_NO.POLYMARKET', minorSpreadContract]]),
+      botState: { positionsMeta: { 'MKT1_NO.POLYMARKET': { pillar: 'B_CONVERGENCE_CARRY', entryPrice: 0.942 } } },
+    }).length,
+    0,
+  );
+  const midEq = computeMidValuedEquity(
+    99_992,
+    new Map([['MKT1_NO.POLYMARKET', { symbol: 'MKT1_NO.POLYMARKET', asset_class: 'prediction', qty: 1000, qtyText: '1000', avgCost: 0.942, markPrice: 0.934 }]]),
+    new Map([['MKT1_NO.POLYMARKET', minorSpreadContract]]),
+  );
+  assert.ok(midEq > 99_994.9);
+
+  const thesisBrokenContract = makeSyntheticContract({ symbol: 'MKT1_NO.POLYMARKET', side: 'NO', eventId: 'e1', bid: 0.890, ask: 0.896 });
   const stops = evaluateProtectiveStops({
-    positionsBySymbol: new Map([['MKT1_YES.POLYMARKET', { symbol: 'MKT1_YES.POLYMARKET', asset_class: 'prediction', qty: 100, qtyText: '100', avgCost: 0.90 }]]),
-    contractsBySymbol: new Map([['MKT1_YES.POLYMARKET', droppedContract]]),
-    botState: { positionsMeta: { 'MKT1_YES.POLYMARKET': { entryPrice: 0.90 } } },
+    positionsBySymbol: new Map([['MKT1_NO.POLYMARKET', { symbol: 'MKT1_NO.POLYMARKET', asset_class: 'prediction', qty: 1000, qtyText: '1000', avgCost: 0.942 }]]),
+    contractsBySymbol: new Map([['MKT1_NO.POLYMARKET', thesisBrokenContract]]),
+    botState: { positionsMeta: { 'MKT1_NO.POLYMARKET': { pillar: 'B_CONVERGENCE_CARRY', entryPrice: 0.942 } } },
   });
   assert.equal(stops.length, 1);
-
-  // Trailing profit-giveback stop harvests +7% peak winner on -3.8% pullback
-  const retracedWinner = makeSyntheticContract({ symbol: 'MKT2_YES.POLYMARKET', eventId: 'e2', bid: 0.618, ask: 0.625 });
-  const trailingStops = evaluateProtectiveStops({
-    positionsBySymbol: new Map([['MKT2_YES.POLYMARKET', { symbol: 'MKT2_YES.POLYMARKET', asset_class: 'prediction', qty: 200, qtyText: '200', avgCost: 0.60 }]]),
-    contractsBySymbol: new Map([['MKT2_YES.POLYMARKET', retracedWinner]]),
-    botState: { positionsMeta: { 'MKT2_YES.POLYMARKET': { entryPrice: 0.60, peakBid: 0.644 } } },
-  });
-  assert.equal(trailingStops.length, 1);
-  assert.match(trailingStops[0].reason, /trailing_profit_stop/);
+  assert.equal(stops[0].orderType, 'limit');
 });

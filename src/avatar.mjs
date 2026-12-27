@@ -70,11 +70,11 @@ export function renderBayesianCrestPng(size = 256) {
       const dy = y - cy;
       const dist = Math.hypot(dx, dy);
 
-      // Deep obsidian-emerald vignette background
+      // Deep sapphire-obsidian vignette background for v2 Bayes Convergence Maker
       const radial = Math.min(1, dist / (size * 0.72));
-      let r = 7 + (1 - radial) * 10;
-      let g = 18 + (1 - radial) * 28;
-      let b = 24 + (1 - radial) * 32;
+      let r = 8 + (1 - radial) * 12;
+      let g = 16 + (1 - radial) * 26;
+      let b = 30 + (1 - radial) * 44;
 
       // Subtle quant calibration grid inside crest
       if (dist < innerR) {
@@ -93,9 +93,9 @@ export function renderBayesianCrestPng(size = 256) {
           const priorVal = gaussian(u, 0.38, 0.17) * 0.56;
           const priorY = baseLineY - priorVal * (size * 0.46);
 
-          // Sharp gold-emerald posterior density curve (Bayesian update)
-          const postVal = gaussian(u, 0.62, 0.095) * 0.94;
-          const postY = baseLineY - postVal * (size * 0.48);
+          // Sharp gold-cyan maker convergence posterior curve (v2 inside-spread maker)
+          const postVal = gaussian(u, 0.68, 0.082) * 0.96;
+          const postY = baseLineY - postVal * (size * 0.49);
 
           // Fill under prior curve (translucent emerald)
           if (y >= priorY && y <= baseLineY) {
@@ -117,9 +117,9 @@ export function renderBayesianCrestPng(size = 256) {
             b = b * (1 - fillAlpha) + fillB * fillAlpha;
           }
 
-          // Posterior MAP vertical credible axis at u = 0.62
-          const mapX = (cx - innerR * 0.86) + 0.62 * (innerR * 1.72);
-          if (Math.abs(x - mapX) < 1.15 && y >= postY && y <= baseLineY && (y % 6 < 4)) {
+          // Posterior MAP vertical credible axis at u = 0.68
+          const mapX = (cx - innerR * 0.86) + 0.68 * (innerR * 1.72);
+          if (Math.abs(x - mapX) < 1.25 && y >= postY && y <= baseLineY && (y % 6 < 4)) {
             r = 251;
             g = 191;
             b = 36;

@@ -33,6 +33,49 @@ export function contractSymbol(slug, side, token) {
 }
 
 /**
+ * Formats and snaps a binary contract limit price (0 < p < 1) cleanly to an exact multiple
+ * of the instrument's price_increment (e.g. 0.001 or 0.01) as a decimal string.
+ */
+export function formatTickLimitPrice(rawPrice, priceIncrement = 0.001, mode = 'floor') {
+  const inc = Number(priceIncrement) > 0 ? Number(priceIncrement) : 0.001;
+  const decimals = Math.max(2, Math.min(6, Math.round(-Math.log10(inc))));
+  const scaled = rawPrice / inc;
+  let steps;
+  if (mode === 'ceil') steps = Math.ceil(scaled - 1e-9);
+  else if (mode === 'nearest') steps = Math.round(scaled);
+  else steps = Math.floor(scaled + 1e-9);
+
+  const minSteps = 1;
+  const maxSteps = Math.floor(1 / inc) - 1;
+  const clampedSteps = Math.max(minSteps, Math.min(maxSteps, steps));
+  const snapped = clampedSteps * inc;
+  return {
+    price: Number(snapped.toFixed(decimals)),
+    priceText: snapped.toFixed(decimals),
+  };
+}
+
+/**
+ * Computes passive inside-spread GTC maker buy limit price:
+ * roundTick(bid + 0.25 * spread) (or bid + priceIncrement when spread >= 3 ticks), strictly < bestAsk.
+ */
+export function computeInsideSpreadMakerBuy(bestBid, bestAsk, priceIncrement = 0.001) {
+  const inc = Number(priceIncrement) > 0 ? Number(priceIncrement) : 0.001;
+  const spread = bestAsk - bestBid;
+  if (!(spread > 0)) {
+    return formatTickLimitPrice(bestBid, inc, 'floor');
+  }
+  const maxMakerPrice = bestAsk - inc;
+  if (maxMakerPrice <= bestBid + 1e-9) {
+    // 1-tick wide market: rest passively on the best bid rather than crossing the ask
+    return formatTickLimitPrice(bestBid, inc, 'nearest');
+  }
+  const stepUp = spread >= 3 * inc ? Math.max(inc, 0.25 * spread) : inc;
+  const candidate = Math.min(maxMakerPrice, bestBid + stepUp);
+  return formatTickLimitPrice(candidate, inc, 'floor');
+}
+
+/**
  * Extracts the underlying market key and side ("YES" or "NO") from a predicted.gg prediction symbol.
  */
 export function splitPredictionSymbol(symbol) {
