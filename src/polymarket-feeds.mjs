@@ -1,0 +1,535 @@
+// Live predicted.gg open prediction instrument discovery + zero-wait Polymarket Gamma/CLOB feed.
+// Maps predicted.gg <MARKET>_YES.POLYMARKET and <MARKET>_NO.POLYMARKET instruments to live
+// multi-level Polymarket CLOB orderbooks, depth imbalance, VWAP execution estimates, and ring-buffer drift.
+
+import { createHash } from 'node:crypto';
+
+const GAMMA_BASE_URL = 'https://gamma-api.polymarket.com';
+const CLOB_BASE_URL = 'https://clob.polymarket.com';
+const MIN_HOURS_BEFORE_END = 6;
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+
+/**
+ * Deterministic predicted.gg contract symbol builder for a Polymarket market slug and side.
+ */
+export function contractSymbol(slug, side, token) {
+  const normalizedSide = String(side).toUpperCase();
+  const suffix = `_${normalizedSide}.POLYMARKET`;
+  let base = String(slug)
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_|_$/g, '');
+  const maxBaseLen = 64 - suffix.length;
+  if (base.length > maxBaseLen) {
+    const digest8 = createHash('sha256')
+      .update(`${base}:${token}`)
+      .digest('hex')
+      .slice(0, 8)
+      .toUpperCase();
+    base = `${base.slice(0, maxBaseLen - 9).replace(/_$/, '')}_${digest8}`;
+  }
+  return `${base}${suffix}`;
+}
+
+/**
+ * Extracts the underlying market key and side ("YES" or "NO") from a predicted.gg prediction symbol.
+ */
+export function splitPredictionSymbol(symbol) {
+  const match = /^(.+)_(YES|NO)\.([A-Z0-9_]+)$/.exec(String(symbol ?? ''));
+  if (!match) return null;
+  return {
+    marketKey: `${match[1]}.${match[3]}`,
+    baseSlug: match[1],
+    side: match[2],
+    venue: match[3],
+  };
+}
+
+function parseJsonArrayField(val) {
+  if (Array.isArray(val)) return val;
+  if (typeof val === 'string' && val.trim().startsWith('[')) {
+    try {
+      const parsed = JSON.parse(val);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+/**
+ * Strict resolution & tradability hygiene check across predicted.gg Instrument and Polymarket Gamma metadata.
+ */
+export function isMarketTradableAndClean(instrument, gammaMarket, nowMs = Date.now()) {
+  if (!instrument || instrument.asset_class !== 'prediction') return false;
+  if (!instrument.tradable || instrument.close_only) return false;
+  if (instrument.status !== 'active' || instrument.resolution_status !== 'open') return false;
+
+  if (gammaMarket) {
+    if (gammaMarket.active === false || gammaMarket.closed === true || gammaMarket.archived === true) {
+      return false;
+    }
+    if (gammaMarket.acceptingOrders === false || gammaMarket.enableOrderBook === false) {
+      return false;
+    }
+    const umaStatuses = parseJsonArrayField(gammaMarket.umaResolutionStatuses);
+    if (umaStatuses.some((s) => ['proposed', 'disputed', 'resolved', 'flagged'].includes(String(s).toLowerCase()))) {
+      return false;
+    }
+    const endsAtMs = Date.parse(gammaMarket.endDate ?? '');
+    if (Number.isFinite(endsAtMs) && endsAtMs <= nowMs + MIN_HOURS_BEFORE_END * HOUR_MS) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Parses a Polymarket CLOB /books document.
+ * Note: CLOB returns bids ascending (0.001 -> bestBid) and asks descending (0.999 -> bestAsk).
+ */
+export function parseClobOrderbook(doc, nearBand = 0.025) {
+  if (!doc || typeof doc !== 'object') return null;
+
+  const bids = (doc.bids ?? [])
+    .map((level) => ({ price: Number(level.price), size: Number(level.size) }))
+    .filter((level) => Number.isFinite(level.price) && Number.isFinite(level.size) && level.price > 0 && level.price < 1 && level.size > 0)
+    .sort((a, b) => b.price - a.price);
+
+  const asks = (doc.asks ?? [])
+    .map((level) => ({ price: Number(level.price), size: Number(level.size) }))
+    .filter((level) => Number.isFinite(level.price) && Number.isFinite(level.size) && level.price > 0 && level.price < 1 && level.size > 0)
+    .sort((a, b) => a.price - b.price);
+
+  if (bids.length === 0 || asks.length === 0) return null;
+  const bestBid = bids[0].price;
+  const bestAsk = asks[0].price;
+  if (!(bestAsk > bestBid)) return null;
+
+  const mid = (bestBid + bestAsk) / 2;
+  const spread = bestAsk - bestBid;
+  const bidTouchShares = bids[0].size;
+  const askTouchShares = asks[0].size;
+  const bidTouchUsd = bestBid * bidTouchShares;
+  const askTouchUsd = bestAsk * askTouchShares;
+  const microprice = (bestBid * askTouchShares + bestAsk * bidTouchShares) / (bidTouchShares + askTouchShares);
+
+  let bidDepthNearUsd = 0;
+  let bidDepthNearShares = 0;
+  for (const level of bids) {
+    if (bestBid - level.price > nearBand) break;
+    bidDepthNearShares += level.size;
+    bidDepthNearUsd += level.price * level.size;
+  }
+
+  let askDepthNearUsd = 0;
+  let askDepthNearShares = 0;
+  for (const level of asks) {
+    if (level.price - bestAsk > nearBand) break;
+    askDepthNearShares += level.size;
+    askDepthNearUsd += level.price * level.size;
+  }
+
+  const totalNearUsd = bidDepthNearUsd + askDepthNearUsd;
+  const depthImbalance = totalNearUsd > 0 ? (bidDepthNearUsd - askDepthNearUsd) / totalNearUsd : 0;
+  const depthRatio = bidDepthNearUsd / Math.max(1, askDepthNearUsd);
+
+  return {
+    assetId: String(doc.asset_id ?? ''),
+    bestBid,
+    bestAsk,
+    mid,
+    spread,
+    microprice,
+    bidTouchShares,
+    askTouchShares,
+    bidTouchUsd,
+    askTouchUsd,
+    bidDepthNearUsd,
+    askDepthNearUsd,
+    bidDepthNearShares,
+    askDepthNearShares,
+    depthImbalance,
+    depthRatio,
+    bids: bids.slice(0, 28),
+    asks: asks.slice(0, 28),
+  };
+}
+
+/**
+ * Computes maximum buy notional (USD) executable on sorted asks while keeping VWAP <= bestAsk + maxVwapSlippage.
+ */
+export function maxBuyUsdWithinSlippage(asks, maxVwapSlippage = 0.004) {
+  if (!Array.isArray(asks) || asks.length === 0) return 0;
+  const bestAsk = asks[0].price;
+  const maxVwap = bestAsk + maxVwapSlippage;
+  let cumUsd = 0;
+  let cumShares = 0;
+
+  for (const level of asks) {
+    const nextShares = cumShares + level.size;
+    const nextUsd = cumUsd + level.price * level.size;
+    const nextVwap = nextUsd / nextShares;
+    if (nextVwap <= maxVwap + 1e-9) {
+      cumShares = nextShares;
+      cumUsd = nextUsd;
+    } else {
+      // Solve partial take dShares at level.price so (cumUsd + level.price * dShares) / (cumShares + dShares) = maxVwap
+      if (level.price > maxVwap && cumShares > 0) {
+        const partialShares = Math.max(0, (maxVwap * cumShares - cumUsd) / (level.price - maxVwap));
+        const cappedShares = Math.min(level.size, partialShares);
+        cumShares += cappedShares;
+        cumUsd += cappedShares * level.price;
+      }
+      break;
+    }
+  }
+  return cumUsd;
+}
+
+/**
+ * Walks sorted asks ascending to estimate VWAP buy execution for a target USD notional.
+ */
+export function estimateBuyFill(asks, targetNotionalUsd) {
+  if (!Array.isArray(asks) || asks.length === 0 || !(targetNotionalUsd > 0)) {
+    return { filledUsd: 0, filledShares: 0, vwapPrice: Infinity, worstPrice: Infinity, fullFill: false };
+  }
+  let remainingUsd = targetNotionalUsd;
+  let filledUsd = 0;
+  let filledShares = 0;
+  let worstPrice = asks[0].price;
+
+  for (const level of asks) {
+    const levelMaxUsd = level.price * level.size;
+    const takeUsd = Math.min(remainingUsd, levelMaxUsd);
+    const takeShares = takeUsd / level.price;
+    filledUsd += takeUsd;
+    filledShares += takeShares;
+    worstPrice = level.price;
+    remainingUsd -= takeUsd;
+    if (remainingUsd <= 1e-6) break;
+  }
+
+  return {
+    filledUsd,
+    filledShares,
+    vwapPrice: filledShares > 0 ? filledUsd / filledShares : Infinity,
+    worstPrice,
+    fullFill: remainingUsd <= 1e-2,
+  };
+}
+
+/**
+ * Walks sorted bids descending to estimate VWAP buy/sell execution for an exact share count.
+ */
+export function estimateSharesFill(levels, targetShares) {
+  if (!Array.isArray(levels) || levels.length === 0 || !(targetShares > 0)) {
+    return { filledShares: 0, filledUsd: 0, vwapPrice: Infinity, worstPrice: Infinity, fullFill: false };
+  }
+  let remainingShares = targetShares;
+  let filledShares = 0;
+  let filledUsd = 0;
+  let worstPrice = levels[0].price;
+
+  for (const level of levels) {
+    const takeShares = Math.min(remainingShares, level.size);
+    filledShares += takeShares;
+    filledUsd += takeShares * level.price;
+    worstPrice = level.price;
+    remainingShares -= takeShares;
+    if (remainingShares <= 1e-6) break;
+  }
+
+  return {
+    filledShares,
+    filledUsd,
+    vwapPrice: filledShares > 0 ? filledUsd / filledShares : Infinity,
+    worstPrice,
+    fullFill: remainingShares <= 1e-3,
+  };
+}
+
+/**
+ * Updates rolling ring buffer for a symbol and derives zero-wait short/hourly/daily drift metrics.
+ * On Tick 1 (cold start), seeds synthetic baseline points from Gamma's 24h & 1h price changes
+ * (sign-flipped for NO contracts!) so scoring operates immediately without waiting 11 minutes.
+ */
+export function updateRingBufferAndDrift(ringBufferMap, symbol, book, gammaDrift, nowMs = Date.now()) {
+  const oneHourChange = Number(gammaDrift?.oneHourChange ?? 0);
+  const oneDayChange = Number(gammaDrift?.oneDayChange ?? 0);
+
+  let samples = Array.isArray(ringBufferMap[symbol]) ? [...ringBufferMap[symbol]] : [];
+  // Drop stale samples older than 6 hours
+  samples = samples.filter((s) => Number.isFinite(s?.p) && nowMs - Number(s?.t ?? 0) <= 6 * HOUR_MS);
+
+  if (samples.length === 0) {
+    const seed1h = Math.max(0.005, Math.min(0.995, book.mid - oneHourChange));
+    const seed15m = Math.max(0.005, Math.min(0.995, book.mid - oneHourChange * 0.35));
+    samples.push({ t: nowMs - HOUR_MS, p: seed1h, seeded: true });
+    samples.push({ t: nowMs - 15 * 60_000, p: seed15m, seeded: true });
+  }
+
+  samples.push({
+    t: nowMs,
+    p: Number(book.mid.toFixed(5)),
+    micro: Number(book.microprice.toFixed(5)),
+    imb: Number(book.depthImbalance.toFixed(4)),
+  });
+
+  if (samples.length > 32) {
+    samples = samples.slice(-32);
+  }
+  ringBufferMap[symbol] = samples;
+
+  const recentSlice = samples.slice(-4);
+  const basePrice = samples[Math.max(0, samples.length - 5)]?.p ?? samples[0].p;
+  const recentMean = recentSlice.reduce((acc, s) => acc + s.p, 0) / recentSlice.length;
+  const shortDrift = (book.microprice * 0.5 + recentMean * 0.5) - basePrice;
+
+  return {
+    sampleCount: samples.length,
+    shortDrift,
+    hourlyDrift: oneHourChange,
+    dailyDrift: oneDayChange,
+    microEdge: book.microprice - book.mid,
+  };
+}
+
+async function fetchJsonWithTimeout(url, init = {}, timeoutMs = 18_000) {
+  const res = await fetch(url, {
+    ...init,
+    signal: AbortSignal.timeout(timeoutMs),
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      ...(init.headers ?? {}),
+    },
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} (${new URL(url).host}${new URL(url).pathname}): ${text.slice(0, 220)}`);
+  }
+  return JSON.parse(text);
+}
+
+/**
+ * Lists all open prediction instruments from predicted.gg (`asset_class=prediction&resolution_status=open`).
+ */
+export async function fetchOpenPredictedInstruments(baseUrl, apiKey) {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const items = [];
+  let cursor = '';
+  do {
+    const qs = `asset_class=prediction&resolution_status=open&limit=500${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+    const page = await fetchJsonWithTimeout(`${cleanBase}/v1/instruments?${qs}`, {
+      headers: { authorization: `Bearer ${apiKey}` },
+    }, 25_000);
+    for (const inst of page.items ?? []) {
+      if (inst.asset_class === 'prediction') {
+        items.push(inst);
+      }
+    }
+    cursor = page.has_more && page.next_cursor ? page.next_cursor : '';
+  } while (cursor);
+  return items;
+}
+
+/**
+ * Fetches active Polymarket Gamma markets across top-volume pages and matches them to predicted.gg symbols.
+ */
+export async function fetchGammaMatchedMarkets(wantedSymbolsSet, maxPages = 8) {
+  const matchedBySymbol = new Map();
+  const offsets = Array.from({ length: maxPages }, (_, idx) => idx * 100);
+
+  for (let batchStart = 0; batchStart < offsets.length; batchStart += 4) {
+    const batchOffsets = offsets.slice(batchStart, batchStart + 4);
+    const pages = await Promise.all(
+      batchOffsets.map((offset) =>
+        fetchJsonWithTimeout(
+          `${GAMMA_BASE_URL}/markets?active=true&closed=false&order=volume24hr&ascending=false&limit=100&offset=${offset}`,
+        ).catch(() => []),
+      ),
+    );
+
+    let gotFullPage = false;
+    for (const markets of pages) {
+      if (Array.isArray(markets) && markets.length === 100) gotFullPage = true;
+      for (const m of markets ?? []) {
+        const tokens = parseJsonArrayField(m.version === 'v2' ? m.positionIds : m.clobTokenIds);
+        if (!m?.slug || tokens.length !== 2) continue;
+
+        const outcomes = parseJsonArrayField(m.outcomes).map((o) => String(o).toUpperCase());
+        const yesIdx = outcomes.indexOf('YES') >= 0 ? outcomes.indexOf('YES') : 0;
+        const noIdx = yesIdx === 0 ? 1 : 0;
+        const sideMap = [
+          { side: 'YES', token: String(tokens[yesIdx]), sign: 1 },
+          { side: 'NO', token: String(tokens[noIdx]), sign: -1 },
+        ];
+
+        for (const leg of sideMap) {
+          const sym = contractSymbol(m.slug, leg.side, leg.token);
+          if (wantedSymbolsSet.has(sym)) {
+            matchedBySymbol.set(sym, {
+              symbol: sym,
+              side: leg.side,
+              token: leg.token,
+              slug: m.slug,
+              question: String(m.question ?? m.slug),
+              volume24hr: Number(m.volume24hr ?? m.volume24hrClob ?? 0) || 0,
+              liquidityUsd: Number(m.liquidityNum ?? m.liquidity ?? 0) || 0,
+              endsAtMs: Date.parse(m.endDate ?? ''),
+              oneHourChange: (Number(m.oneHourPriceChange ?? 0) || 0) * leg.sign,
+              oneDayChange: (Number(m.oneDayPriceChange ?? 0) || 0) * leg.sign,
+              rawGamma: m,
+            });
+          }
+        }
+      }
+    }
+    if (!gotFullPage || matchedBySymbol.size >= wantedSymbolsSet.size) break;
+  }
+
+  return matchedBySymbol;
+}
+
+/**
+ * Batch-fetches multi-level CLOB orderbooks from Polymarket in safe chunks.
+ */
+export async function fetchClobOrderbooks(tokenIds, chunkSize = 140) {
+  const uniqueTokens = [...new Set(tokenIds.filter(Boolean))];
+  const booksByToken = new Map();
+  for (let i = 0; i < uniqueTokens.length; i += chunkSize) {
+    const slice = uniqueTokens.slice(i, i + chunkSize);
+    const docs = await fetchJsonWithTimeout(`${CLOB_BASE_URL}/books`, {
+      method: 'POST',
+      body: JSON.stringify(slice.map((t) => ({ token_id: t }))),
+    });
+    for (const doc of docs ?? []) {
+      const parsed = parseClobOrderbook(doc);
+      if (parsed && parsed.assetId) {
+        booksByToken.set(parsed.assetId, parsed);
+      }
+    }
+  }
+  return booksByToken;
+}
+
+/**
+ * End-to-end live universe discovery:
+ * 1) Lists open predicted.gg prediction instruments
+ * 2) Matches against active Polymarket Gamma metadata + resolution filters
+ * 3) Pulls multi-level CLOB books & updates zero-wait drift ring buffer
+ * 4) Pairs <MARKET>_YES and <MARKET>_NO legs for binary complement arbitrage
+ */
+export async function discoverOpenPredictionUniverse({
+  baseUrl = 'https://api.predicted.gg',
+  apiKey,
+  ringBuffer = {},
+  maxSpread = 0.025,
+  maxGammaPages = 12,
+  nowMs = Date.now(),
+}) {
+  const instruments = await fetchOpenPredictedInstruments(baseUrl, apiKey);
+  const instrumentsBySymbol = new Map();
+  for (const inst of instruments) {
+    instrumentsBySymbol.set(inst.symbol, inst);
+  }
+
+  const wantedSymbols = new Set(instruments.map((i) => i.symbol));
+  const gammaBySymbol = await fetchGammaMatchedMarkets(wantedSymbols, maxGammaPages);
+
+  const cleanCandidates = [];
+  for (const inst of instruments) {
+    const gamma = gammaBySymbol.get(inst.symbol);
+    if (!gamma) continue;
+    if (!isMarketTradableAndClean(inst, gamma.rawGamma, nowMs)) continue;
+    cleanCandidates.push({ inst, gamma });
+  }
+
+  const booksByToken = await fetchClobOrderbooks(cleanCandidates.map((c) => c.gamma.token));
+
+  const contracts = [];
+  const contractsBySymbol = new Map();
+  let wideSpreadSkipped = 0;
+
+  for (const { inst, gamma } of cleanCandidates) {
+    const book = booksByToken.get(gamma.token);
+    if (!book) continue;
+
+    const drift = updateRingBufferAndDrift(ringBuffer, inst.symbol, book, gamma, nowMs);
+    const parsedSym = splitPredictionSymbol(inst.symbol);
+    const daysToEnd = Number.isFinite(gamma.endsAtMs)
+      ? Math.max(0, (gamma.endsAtMs - nowMs) / DAY_MS)
+      : 30;
+
+    const contract = {
+      symbol: inst.symbol,
+      side: parsedSym?.side ?? String(inst.outcome_side ?? 'YES').toUpperCase(),
+      marketSlug: gamma.slug,
+      marketKey: `${String(gamma.slug).toUpperCase()}.${parsedSym?.venue ?? inst.venue ?? 'POLYMARKET'}`,
+      eventId: inst.event_id || parsedSym?.marketKey || inst.symbol,
+      correlationGroupId: inst.neg_risk_group_id || inst.event_id || gamma.slug || inst.symbol,
+      name: inst.name || gamma.question,
+      minQty: Number(inst.min_qty ?? 5) || 5,
+      qtyIncrement: Number(inst.qty_increment ?? 0.01) || 0.01,
+      priceIncrement: Number(inst.price_increment ?? 0.001) || 0.001,
+      ticksSpread: Math.max(1, Math.round(book.spread / (Number(inst.price_increment ?? 0.001) || 0.001))),
+      token: gamma.token,
+      volume24hr: gamma.volume24hr,
+      liquidityUsd: gamma.liquidityUsd,
+      endsAtMs: gamma.endsAtMs,
+      daysToEnd,
+      book,
+      drift,
+      wideSpread: book.spread > maxSpread,
+    };
+
+    contractsBySymbol.set(contract.symbol, contract);
+    if (contract.wideSpread) {
+      wideSpreadSkipped += 1;
+    } else {
+      contracts.push(contract);
+    }
+  }
+
+  // Group paired YES + NO legs sharing the exact underlying binary marketKey
+  const pairBuckets = new Map();
+  for (const c of contractsBySymbol.values()) {
+    const bucket = pairBuckets.get(c.marketKey) ?? {};
+    if (c.side === 'YES') bucket.yes = c;
+    if (c.side === 'NO') bucket.no = c;
+    pairBuckets.set(c.marketKey, bucket);
+  }
+
+  const eventPairs = [];
+  for (const [marketKey, pair] of pairBuckets.entries()) {
+    if (pair.yes && pair.no) {
+      eventPairs.push({
+        marketKey,
+        eventId: pair.yes.eventId,
+        correlationGroupId: pair.yes.correlationGroupId,
+        yes: pair.yes,
+        no: pair.no,
+        combinedAsk: pair.yes.book.bestAsk + pair.no.book.bestAsk,
+        combinedBid: pair.yes.book.bestBid + pair.no.book.bestBid,
+      });
+    }
+  }
+
+  return {
+    instrumentsBySymbol,
+    contractsBySymbol,
+    contracts,
+    eventPairs,
+    stats: {
+      totalOpenInstruments: instruments.length,
+      gammaMatched: gammaBySymbol.size,
+      cleanWithBooks: contractsBySymbol.size,
+      eligibleTightSpread: contracts.length,
+      wideSpreadSkipped,
+      pairedBinaryMarkets: eventPairs.length,
+    },
+  };
+}

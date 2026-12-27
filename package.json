@@ -1,0 +1,17 @@
+{
+  "name": "predicted-predictions-week-01",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bayes Event Arb — Three-pillar Bayesian prediction market quant engine for predicted.gg optimized for MPPM(gamma=10)",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "avatar": "node src/avatar.mjs",
+    "bind": "node src/bind.mjs",
+    "dry-run": "node src/bot.mjs --dry-run",
+    "start": "node src/bot.mjs",
+    "test": "node --test test/prediction-engine.test.mjs"
+  }
+}
