@@ -244,12 +244,17 @@ test('Pillar B Convergence Carry (passive maker & <=0.2c ultra-tight take) and P
 
   // Ultra-tight <=0.002 spread in [0.93, 0.988] with resolution gain >= 6x spread crosses ask directly
   const ultraTightCarry = makeSyntheticContract({
-    ...noCarry,
     symbol: 'ULTRA_TIGHT_NO.POLYMARKET',
+    side: 'NO',
+    marketKey: 'ULTRA_TIGHT.POLYMARKET',
     eventId: 'evt_ultra_tight',
     bid: 0.945,
     ask: 0.947,
+    bidSize: 5000,
+    askSize: 3000,
     daysToEnd: 5,
+    shortDrift: 0.001,
+    hourlyDrift: 0.002,
   });
   const ultraSig = evaluateConvergenceCarry(ultraTightCarry, 100_000);
   assert.ok(ultraSig);
@@ -258,22 +263,33 @@ test('Pillar B Convergence Carry (passive maker & <=0.2c ultra-tight take) and P
 
   // Near-term (4d) carry ranks strictly ahead of distant (120d) carry and filters stagnant (>150d) contracts
   const mediumDatedCarry = makeSyntheticContract({
-    ...noCarry,
     symbol: 'DISTANT_120D_NO.POLYMARKET',
+    side: 'NO',
+    marketKey: 'DISTANT_120D.POLYMARKET',
     eventId: 'evt_distant_120',
+    bid: 0.932,
+    ask: 0.938,
+    bidSize: 5000,
+    askSize: 3000,
     daysToEnd: 120,
+    shortDrift: 0.001,
+    hourlyDrift: 0.002,
   });
   const mediumSig = evaluateConvergenceCarry(mediumDatedCarry, 100_000);
   assert.ok(mediumSig && carrySig.score > mediumSig.score);
 
   const stagnant680d = makeSyntheticContract({
-    ...noCarry,
     symbol: 'STAGNANT_2028_NO.POLYMARKET',
+    side: 'NO',
+    marketKey: 'STAGNANT_2028.POLYMARKET',
     eventId: 'evt_stagnant_2028',
-    daysToEnd: 680,
+    bid: 0.932,
+    ask: 0.938,
     bidSize: 1800,
     askSize: 1500,
+    daysToEnd: 680,
     shortDrift: 0.0002,
+    hourlyDrift: 0.0002,
   });
   assert.equal(evaluateConvergenceCarry(stagnant680d, 100_000), null);
 

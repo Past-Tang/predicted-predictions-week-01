@@ -158,12 +158,15 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
 
   // Determine whether ultra-tight direct ask execution (spread <= 0.002, ask in [0.93, 0.988], gain >= 6x spread) applies
   const resolutionGainFromAsk = 1.0 - book.bestAsk;
+  const ultraTightDepthUsd = maxBuyUsdWithinSlippage(book.asks, 0.0012);
+  const minSliceUsd = config.minOrderNotionalUsd ?? 400;
   const canTakeUltraTightAsk =
     book.spread <= 0.002 + 1e-9 &&
     book.bestAsk >= 0.93 &&
     book.bestAsk <= maxUltraTightAsk &&
     resolutionGainFromAsk >= 6 * book.spread - 1e-9 &&
-    contract.daysToEnd <= 35;
+    contract.daysToEnd <= 35 &&
+    ultraTightDepthUsd >= minSliceUsd;
 
   const makerQuote = computeInsideSpreadMakerBuy(book.bestBid, book.bestAsk, contract.priceIncrement);
   const entryRefPrice = canTakeUltraTightAsk ? book.bestAsk : makerQuote.price;
@@ -189,10 +192,10 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
   // Staggered $400-$1,500 slice sizing within 2.5% per-contract cap
   const rawSliceUsd = Math.min(equity * maxContractFrac, sliceMaxUsd);
   const depthCapUsd = canTakeUltraTightAsk
-    ? Math.min(book.askTouchUsd * 0.85, maxBuyUsdWithinSlippage(book.asks, 0.001))
+    ? ultraTightDepthUsd
     : Math.max(450, book.bidDepthNearUsd * 0.35);
-  const desiredUsd = Math.min(rawSliceUsd, Math.max(canTakeUltraTightAsk ? 0 : 400, depthCapUsd));
-  if (desiredUsd < (config.minOrderNotionalUsd ?? 400)) return null;
+  const desiredUsd = Math.min(rawSliceUsd, depthCapUsd);
+  if (desiredUsd < minSliceUsd) return null;
 
   const rawShares = desiredUsd / limitPriceObj.price;
   const targetShares = Number((Math.floor(rawShares / contract.qtyIncrement) * contract.qtyIncrement).toFixed(2));
