@@ -57,11 +57,11 @@ function makeSyntheticContract({
   const book = parseClobOrderbook({
     asset_id: `tok_${symbol}`,
     bids: [
-      { price: String(Math.max(0.01, bid - 0.01)), size: String(bidSize * 0.5) },
+      { price: String(Math.max(0.001, Number((bid - 0.005).toFixed(4)))), size: String(bidSize * 0.5) },
       { price: String(bid), size: String(bidSize) },
     ],
     asks: [
-      { price: String(Math.min(0.99, ask + 0.01)), size: String(askSize * 0.5) },
+      { price: String(Math.min(0.999, Number((ask + 0.005).toFixed(4)))), size: String(askSize * 0.5) },
       { price: String(ask), size: String(askSize) },
     ],
   });
@@ -319,7 +319,7 @@ test('Pillar B [0.955, 0.993] High-Certainty Convergence Carry & Restricted Pill
   assert.ok(momSig.targetUsd <= 600.01, `Expected Pillar C capped <= $600, got ${momSig.targetUsd}`);
 });
 
-test('MPPM(gamma=10) v2 Risk Guard: >=75% cash reserve, $2.5k/$3.5k caps, no bid-gap dump, 2-stage UTC guard & stale cancel triple-lock', () => {
+test('MPPM(gamma=10) v3 Risk Guard: >=86% cash reserve, $1.2k/$2.4k caps, topic dedup, 0.01 qty_increment floor & 10m 422 backoff', () => {
   // Triple-lock checks (submission + cancel)
   assert.equal(isProtectedBindOrder({ client_order_id: 'mf1:abcd', symbol: 'BTC-USD', asset_class: 'crypto' }), true);
   assert.throws(() =>
