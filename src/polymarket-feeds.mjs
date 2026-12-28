@@ -9,6 +9,87 @@ const CLOB_BASE_URL = 'https://clob.polymarket.com';
 const MIN_HOURS_BEFORE_END = 6;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
+export const RACE_IN_WINDOW_RESOLUTION_CUTOFF_MS = Date.parse('2027-01-02T18:00:00Z');
+
+const TOPIC_RULES = [
+  { topic: 'TOPIC:CUBA', patterns: ['CUBA', 'CUBAN', 'DIAZ_CANEL', 'DAZ_CANEL', 'HAVANA'] },
+  { topic: 'TOPIC:IRAN_ISRAEL', patterns: ['IRAN', 'IRANIAN', 'ISRAEL', 'GAZA', 'TEHRAN', 'HORMUZ', 'NETANYAHU', 'KHAMENEI', 'HEZBOLLAH'] },
+  { topic: 'TOPIC:RUSSIA_UKRAINE', patterns: ['RUSSIA', 'RUSSIAN', 'UKRAINE', 'PUTIN', 'ZELENSKY', 'KYIV'] },
+  { topic: 'TOPIC:CHINA_TAIWAN', patterns: ['CHINA', 'CHINESE', 'TAIWAN', 'XI_JINPING'] },
+  { topic: 'TOPIC:FRANCE_ELECTION', patterns: ['FRENCH', 'FRANCE', 'MLENCHON', 'MELENCHON', 'HOLLANDE', 'LISNARD', 'LECORNU', 'BOUAMRANE', 'LE_PEN', 'MACRON', 'BARDELLA'] },
+  { topic: 'TOPIC:US_2028_ELECTION', patterns: ['2028_DEMOCRATIC', '2028_REPUBLICAN', '2028_US_PRESIDENT', 'NEWSOM', 'OSSOFF', 'ANDREW_YANG', 'MCENTEE', 'VANCE', 'SHAPIRO', 'WHITMER'] },
+  { topic: 'TOPIC:FED_RATES', patterns: ['FED_', 'FEDERAL_RESERVE', 'INTEREST_RATE', 'RATE_CUT', 'FOMC', 'POWELL'] },
+  { topic: 'TOPIC:BITCOIN_CRYPTO', patterns: ['BITCOIN', 'BTC', 'SATOSHI', 'ETHEREUM', 'SOLANA', 'MICROSTRATEGY'] },
+  { topic: 'TOPIC:CLARITY_ACT', patterns: ['CLARITY_ACT', '3633'] },
+  { topic: 'TOPIC:CHIP_EXPORT', patterns: ['CHIP_EXPORT', 'CHIP_SECURITY', 'EXPORT_LICENSING', 'EXPORT_CONTROL'] },
+  { topic: 'TOPIC:AI_MODELS', patterns: ['BEST_AI_MODEL', 'OPENAI', 'GOOGLE_HAVE_THE_BEST', 'ANTHROPIC', 'DEEPSEEK', 'XAI'] },
+  { topic: 'TOPIC:US_EXEC_BRANCH', patterns: ['TRUMP_OUT', 'HEGSETH', 'DOGE', 'MUSK'] },
+  { topic: 'TOPIC:BOX_OFFICE', patterns: ['TOP_GROSSIN', 'WUTHERING_HEIGHTS', 'AVENGERS'] },
+  { topic: 'TOPIC:NBA_CHAMPION', patterns: ['TRAIL_BLAZERS', '2027_NBA', 'CELTICS', 'LAKERS', 'THUNDER'] },
+  { topic: 'TOPIC:BANGLADESH', patterns: ['BANGLADESH', 'HASINA'] },
+  { topic: 'TOPIC:VENEZUELA', patterns: ['VENEZUELA', 'MADURO'] },
+  { topic: 'TOPIC:KOREA', patterns: ['KOREA', 'PYONGYANG', 'YOON'] },
+  { topic: 'TOPIC:CANADA_UK', patterns: ['CANADA', 'TRUDEAU', 'POILIEVRE', 'STARMER'] },
+];
+
+const TOPIC_STOPWORDS = new Set([
+  'WILL', 'THE', 'BE', 'IN', 'BY', 'BEFORE', 'AFTER', 'ON', 'OF', 'TO', 'A', 'AN', 'AT',
+  'END', 'THIS', 'YEAR', '2025', '2026', '2027', '2028', 'JANUARY', 'FEBRUARY', 'MARCH',
+  'APRIL', 'MAY', 'JUNE', 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER',
+  '31', '30', 'YES', 'NO', 'POLYMARKET', 'OUT', 'AS', 'WIN', 'SIGNED', 'INTO', 'LAW',
+  'BECOME', 'DIP', 'REACH', 'HAPPEN', 'RETURN', 'CONTINUES', 'THROUG', 'THROUGH', 'EFFECTIVE',
+]);
+
+/**
+ * Extracts a normalized macro/country/person/bill topic stem so the portfolio holds at most 1 contract
+ * per underlying country, politician, bill, or asset (preventing correlated Cuba/Bitcoin/Fed stacking).
+ */
+export function extractTopicEntityKey(symbol, name = '', slug = '') {
+  const combined = `${String(symbol ?? '')}_${String(name ?? '')}_${String(slug ?? '')}`
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_');
+
+  for (const rule of TOPIC_RULES) {
+    if (rule.patterns.some((pat) => combined.includes(pat))) {
+      return rule.topic;
+    }
+  }
+
+  const baseSym = String(symbol ?? '')
+    .toUpperCase()
+    .replace(/_(YES|NO)\.[A-Z0-9_]+$/, '')
+    .replace(/_[0-9A-F]{8}$/, '');
+  const tokens = baseSym
+    .split('_')
+    .filter((tok) => tok.length >= 3 && !TOPIC_STOPWORDS.has(tok) && !/^[0-9]+$/.test(tok));
+
+  if (tokens.length === 0) return `TOPIC:${baseSym || 'UNKNOWN'}`;
+  return `TOPIC:${tokens.slice(0, 2).join('_')}`;
+}
+
+/**
+ * Strictly floors every buy or sell/exit share quantity to an exact multiple of `qtyIncrement`
+ * (default "0.01") and rejects residual dust smaller than `(minQty || qtyIncrement)` so
+ * predicted.gg NEVER rejects an order with HTTP 422 `qty_increment`.
+ */
+export function formatOrderQty(rawQty, qtyIncrement = 0.01, minQty = 0.01) {
+  const num = Number(rawQty);
+  const inc = Number(qtyIncrement) > 0 ? Number(qtyIncrement) : 0.01;
+  if (!Number.isFinite(num) || !(num > 0)) return null;
+
+  const decimals = Math.max(0, Math.min(8, Math.round(-Math.log10(inc))));
+  const steps = Math.floor(num / inc + 1e-9);
+  const floored = Number((steps * inc).toFixed(decimals));
+  const minThreshold = Math.max(inc, Number(minQty) > 0 ? Number(minQty) : inc);
+
+  if (!(floored + 1e-12 >= minThreshold)) {
+    return null;
+  }
+  return {
+    qty: floored,
+    qtyText: floored.toFixed(decimals),
+  };
+}
 
 /**
  * Deterministic predicted.gg contract symbol builder for a Polymarket market slug and side.
@@ -507,6 +588,10 @@ export async function discoverOpenPredictionUniverse({
       ? Math.max(0, (gamma.endsAtMs - nowMs) / DAY_MS)
       : 30;
 
+    const topicKey = extractTopicEntityKey(inst.symbol, inst.name || gamma.question, gamma.slug);
+    const resolvesInWindow =
+      Number.isFinite(gamma.endsAtMs) && gamma.endsAtMs <= RACE_IN_WINDOW_RESOLUTION_CUTOFF_MS;
+
     const contract = {
       symbol: inst.symbol,
       side: parsedSym?.side ?? String(inst.outcome_side ?? 'YES').toUpperCase(),
@@ -514,6 +599,8 @@ export async function discoverOpenPredictionUniverse({
       marketKey: `${String(gamma.slug).toUpperCase()}.${parsedSym?.venue ?? inst.venue ?? 'POLYMARKET'}`,
       eventId: inst.event_id || parsedSym?.marketKey || inst.symbol,
       correlationGroupId: inst.neg_risk_group_id || inst.event_id || gamma.slug || inst.symbol,
+      topicKey,
+      resolvesInWindow,
       name: inst.name || gamma.question,
       minQty: Number(inst.min_qty ?? 5) || 5,
       qtyIncrement: Number(inst.qty_increment ?? 0.01) || 0.01,
@@ -553,6 +640,7 @@ export async function discoverOpenPredictionUniverse({
         marketKey,
         eventId: pair.yes.eventId,
         correlationGroupId: pair.yes.correlationGroupId,
+        topicKey: pair.yes.topicKey,
         yes: pair.yes,
         no: pair.no,
         combinedAsk: pair.yes.book.bestAsk + pair.no.book.bestAsk,

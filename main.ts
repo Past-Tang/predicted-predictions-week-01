@@ -26,6 +26,8 @@ interface SignedVenueReceipt {
   agent_id: string;
   order_id: string;
   client_order_id: string;
+  seq?: number;
+  event_seq?: number;
   body_hash: string;
   commitment: string;
   signature: string;
@@ -40,7 +42,7 @@ interface PredictedBindManifest {
 const MAX_BIND_FILE_BYTES = 16_384;
 const EXPECTED_SLUG = 'predicted-predictions-week-01';
 const EXPECTED_MAKEFUN_ACCOUNT_ID = '01a26057-3570-7341-bba7-db4fc684b2f8';
-const EXPECTED_HANDLE = 'bayes-convergence-maker';
+const EXPECTED_HANDLE = 'bayes-resolution-arb';
 const BIND_NONCE_PATTERN = /^mf1:[a-z2-7]{40}$/;
 const HEX64_PATTERN = /^[0-9a-f]{64}$/;
 const RFC4648_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
@@ -103,6 +105,9 @@ function verifyBindManifest(rawBytes: Buffer): PredictedBindManifest {
     (parsed.order.filled_qty !== undefined && parsed.order.filled_qty !== '0')
   ) {
     throw new Error('Bind order must be an unfilled $1 resting GTC BTC-USD limit buy to preserve out_of_class_fills === 0');
+  }
+  if (parsed.receipt.version !== 1) {
+    throw new Error(`Unsupported venue receipt schema version: ${parsed.receipt.version}`);
   }
   if (!HEX64_PATTERN.test(parsed.receipt.body_hash) || !HEX64_PATTERN.test(parsed.receipt.commitment)) {
     throw new Error('Receipt body_hash or commitment is not a valid 64-char lowercase SHA-256 hex digest');

@@ -9,7 +9,7 @@
 
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { discoverOpenPredictionUniverse } from './polymarket-feeds.mjs';
+import { discoverOpenPredictionUniverse, formatOrderQty } from './polymarket-feeds.mjs';
 import {
   DEFAULT_RISK_CONFIG,
   allocateRiskBudgetedEntries,
@@ -19,7 +19,9 @@ import {
   evaluateProtectiveStops,
   evaluateUtcDailySplitGuard,
   isProtectedBindOrder,
+  isSymbolInOrderBackoff,
   loadPersistedBotState,
+  recordOrderRejectBackoff,
   savePersistedBotState,
   selectStaleRaceOrdersToCancel,
 } from './risk.mjs';
@@ -197,6 +199,8 @@ export async function runCycle(runtime) {
     openRaceBuyOrders: remainingOpenBuys,
     contractsBySymbol: universe.contractsBySymbol,
     allowNewEntries: splitGuard.allowNewEntries,
+    botState,
+    nowMs: Date.now(),
     config: riskConfig,
   });
 
@@ -210,8 +214,14 @@ export async function runCycle(runtime) {
 
   let ordersSubmitted = 0;
 
-  // Execute exits via limit-at-bid (or market only if book missing)
+  // Execute exits via limit-at-bid with strict qty_increment flooring & 10m 422 backoff guard
+  const nowMs = Date.now();
   for (const ex of allExits) {
+    if (isSymbolInOrderBackoff(botState, ex.symbol, nowMs)) continue;
+    const c = universe.contractsBySymbol.get(ex.symbol);
+    const formattedExitQty = formatOrderQty(ex.qty ?? ex.qtyText, c?.qtyIncrement ?? 0.01, c?.minQty ?? 5);
+    if (!formattedExitQty) continue;
+
     const previewSeq = botState.seq + 1;
     const previewId = `mf1.${commit8}.${previewSeq}`;
     const useLimit = ex.orderType === 'limit' && ex.limitPriceText;
@@ -221,7 +231,7 @@ export async function runCycle(runtime) {
       asset_class: 'prediction',
       side: 'sell',
       type: useLimit ? 'limit' : 'market',
-      qty: String(ex.qtyText),
+      qty: formattedExitQty.qtyText,
       ...(useLimit ? { limit_price: String(ex.limitPriceText) } : {}),
       time_in_force: 'gtc',
     };
@@ -244,12 +254,20 @@ export async function runCycle(runtime) {
         `  [EXIT] SELL ${req.qty} ${req.symbol} ${useLimit ? `@ ${req.limit_price}` : '(mkt)'} id=${req.client_order_id} order=${accepted.receipt?.order_id ?? ''} reason=${ex.reason}`,
       );
     } catch (err) {
+      if (String(err.message).includes('HTTP 422')) {
+        recordOrderRejectBackoff(botState, ex.symbol, Date.now(), riskConfig);
+      }
       console.error(`  [EXIT REFUSED] ${req.symbol}: ${err.message}`);
     }
   }
 
-  // Execute risk-approved passive maker / ultra-tight GTC limit entries
+  // Execute risk-approved passive maker / ultra-tight GTC limit entries with strict qty_increment flooring & 10m 422 backoff
   for (const entry of allocation.approvedOrders) {
+    if (isSymbolInOrderBackoff(botState, entry.symbol, nowMs)) continue;
+    const c = universe.contractsBySymbol.get(entry.symbol);
+    const formattedBuyQty = formatOrderQty(entry.qty, c?.qtyIncrement ?? 0.01, c?.minQty ?? 5);
+    if (!formattedBuyQty) continue;
+
     const previewSeq = botState.seq + 1;
     const previewId = `mf1.${commit8}.${previewSeq}`;
     const useLimit = entry.orderType === 'limit' && entry.limitPriceText;
@@ -259,7 +277,7 @@ export async function runCycle(runtime) {
       asset_class: 'prediction',
       side: 'buy',
       type: useLimit ? 'limit' : 'market',
-      qty: String(entry.qty),
+      qty: formattedBuyQty.qtyText,
       ...(useLimit ? { limit_price: String(entry.limitPriceText) } : {}),
       time_in_force: 'gtc',
     };
@@ -290,6 +308,9 @@ export async function runCycle(runtime) {
         `  [ENTRY] [${entry.pillar}:${entry.executionStyle}] BUY ${req.qty} ${req.symbol} @ ${req.limit_price ?? 'mkt'} (~$${entry.estimatedUsd.toFixed(2)}) id=${req.client_order_id} order=${accepted.receipt?.order_id ?? ''}`,
       );
     } catch (err) {
+      if (String(err.message).includes('HTTP 422')) {
+        recordOrderRejectBackoff(botState, entry.symbol, Date.now(), riskConfig);
+      }
       console.error(`  [ENTRY REFUSED] ${req.symbol}: ${err.message}`);
     }
   }
@@ -336,7 +357,7 @@ async function main() {
   };
 
   console.log(
-    `Bayes Convergence Maker v2 initialized (mode=${flags.dryRun ? 'DRY-RUN (0 orders sent)' : `LIVE commit8=${commit8}`}, poll=${pollSec}s)`,
+    `Bayes Resolution Arb v3 initialized (mode=${flags.dryRun ? 'DRY-RUN (0 orders sent)' : `LIVE commit8=${commit8}`}, poll=${pollSec}s)`,
   );
 
   while (true) {
