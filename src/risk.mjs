@@ -275,7 +275,19 @@ export function evaluateUtcDailySplitGuard(
   const trailArm = config.dailyTrailArmReturn ?? DEFAULT_RISK_CONFIG.dailyTrailArmReturn;
   const trailGiveback = config.dailyTrailGiveback ?? DEFAULT_RISK_CONFIG.dailyTrailGiveback;
 
-  if (botState.dayPeakReturn >= trailArm) {
+  // Auto-clear any legacy v3 micro-profit lock (< +2.20% peak) or -0.28% micro-pause upon v4.0 hot-swap
+  if ((botState.dayPeakReturn ?? 0) < trailArm) {
+    botState.activeRatchetTier = 0;
+    botState.lockedFloorReturn = null;
+    if (
+      botState.haltReason &&
+      (String(botState.haltReason).includes('ratchet') || String(botState.haltReason).includes('entry_pause'))
+    ) {
+      botState.haltedForUtcDay = false;
+      botState.pausedNewEntriesForUtcDay = false;
+      botState.haltReason = null;
+    }
+  } else {
     botState.activeRatchetTier = 1;
     const candidateFloor = botState.dayPeakReturn - trailGiveback;
     botState.lockedFloorReturn = Math.max(botState.lockedFloorReturn ?? -Infinity, candidateFloor);

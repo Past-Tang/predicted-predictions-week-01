@@ -372,6 +372,23 @@ test('MPPM(gamma=10) v4.0 Full-Capital Guard: 85-95% deployment, <=$7.5k/mkt, +2
     const reloaded = loadPersistedBotState(stateFile);
     assert.equal(reloaded.haltedForUtcDay, true);
 
+    // Legacy v3 micro-lock (< +2.20% peak) auto-clears cleanly on v4.0 hot-swap
+    const legacyState = {
+      ...loadPersistedBotState(''),
+      utcDay: '2026-12-31',
+      dayOpenEquity: 100_000,
+      dayPeakEquity: 100_300,
+      dayPeakReturn: 0.003,
+      activeRatchetTier: 1,
+      lockedFloorReturn: 0.001,
+      haltedForUtcDay: true,
+      pausedNewEntriesForUtcDay: true,
+      haltReason: 'utc_profit_ratchet_tier1_lock(markRet=+0.09%<=floor=+0.10%)',
+    };
+    const clearedG = evaluateUtcDailySplitGuard(legacyState, 100_080, nowMs);
+    assert.equal(clearedG.allowNewEntries, true);
+    assert.equal(clearedG.lockedFloorReturn, null);
+
     // -1.10% hard daily mark-to-market stop shield check
     const stopState = loadPersistedBotState('');
     evaluateUtcDailySplitGuard(stopState, 100_000, Date.parse('2027-01-01T00:05:00Z'));
