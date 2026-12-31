@@ -6,10 +6,10 @@ import { createHash } from 'node:crypto';
 
 const GAMMA_BASE_URL = 'https://gamma-api.polymarket.com';
 const CLOB_BASE_URL = 'https://clob.polymarket.com';
-const MIN_HOURS_BEFORE_END = 6;
+const MIN_HOURS_BEFORE_END = 4;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
-export const RACE_IN_WINDOW_RESOLUTION_CUTOFF_MS = Date.parse('2027-01-02T18:00:00Z');
+export const RACE_IN_WINDOW_RESOLUTION_CUTOFF_MS = Date.parse('2027-01-02T23:00:00Z');
 
 const TOPIC_RULES = [
   { topic: 'TOPIC:CUBA', patterns: ['CUBA', 'CUBAN', 'DIAZ_CANEL', 'DAZ_CANEL', 'HAVANA'] },
@@ -17,15 +17,19 @@ const TOPIC_RULES = [
   { topic: 'TOPIC:RUSSIA_UKRAINE', patterns: ['RUSSIA', 'RUSSIAN', 'UKRAINE', 'PUTIN', 'ZELENSKY', 'KYIV'] },
   { topic: 'TOPIC:CHINA_TAIWAN', patterns: ['CHINA', 'CHINESE', 'TAIWAN', 'XI_JINPING'] },
   { topic: 'TOPIC:FRANCE_ELECTION', patterns: ['FRENCH', 'FRANCE', 'MLENCHON', 'MELENCHON', 'HOLLANDE', 'LISNARD', 'LECORNU', 'BOUAMRANE', 'LE_PEN', 'MACRON', 'BARDELLA'] },
-  { topic: 'TOPIC:US_2028_ELECTION', patterns: ['2028_DEMOCRATIC', '2028_REPUBLICAN', '2028_US_PRESIDENT', 'NEWSOM', 'OSSOFF', 'ANDREW_YANG', 'MCENTEE', 'VANCE', 'SHAPIRO', 'WHITMER'] },
+  { topic: 'TOPIC:US_2028_ELECTION', patterns: ['2028_DEMOCRATIC', '2028_REPUBLICAN', '2028_US_PRESIDENT', 'NEWSOM', 'OSSOFF', 'ANDREW_YANG', 'MCENTEE', 'VANCE', 'SHAPIRO', 'WHITMER', 'HARRIS', 'DESANTIS', 'RUBIO', 'HAWLEY'] },
   { topic: 'TOPIC:FED_RATES', patterns: ['FED_', 'FEDERAL_RESERVE', 'INTEREST_RATE', 'RATE_CUT', 'FOMC', 'POWELL'] },
-  { topic: 'TOPIC:BITCOIN_CRYPTO', patterns: ['BITCOIN', 'BTC', 'SATOSHI', 'ETHEREUM', 'SOLANA', 'MICROSTRATEGY'] },
+  { topic: 'TOPIC:BTC_DOWNSIDE_FLOOR', patterns: ['BITCOIN_DIP', 'BTC_DIP'] },
+  { topic: 'TOPIC:BTC_UPSIDE_CAP', patterns: ['BITCOIN_REACH', 'BTC_REACH'] },
+  { topic: 'TOPIC:BITCOIN_CRYPTO', patterns: ['BITCOIN', 'BTC', 'SATOSHI'] },
+  { topic: 'TOPIC:ALT_CRYPTO', patterns: ['ETHEREUM', 'SOLANA', 'XRP', 'DOGE', 'VARIATIONAL', 'MICROSTRATEGY'] },
   { topic: 'TOPIC:CLARITY_ACT', patterns: ['CLARITY_ACT', '3633'] },
-  { topic: 'TOPIC:CHIP_EXPORT', patterns: ['CHIP_EXPORT', 'CHIP_SECURITY', 'EXPORT_LICENSING', 'EXPORT_CONTROL'] },
+  { topic: 'TOPIC:CHIP_EXPORT', patterns: ['CHIP_EXPORT', 'CHIP_SECURITY', 'EXPORT_LICENSING', 'EXPORT_CONTROL', 'H200'] },
   { topic: 'TOPIC:AI_MODELS', patterns: ['BEST_AI_MODEL', 'OPENAI', 'GOOGLE_HAVE_THE_BEST', 'ANTHROPIC', 'DEEPSEEK', 'XAI'] },
-  { topic: 'TOPIC:US_EXEC_BRANCH', patterns: ['TRUMP_OUT', 'HEGSETH', 'DOGE', 'MUSK'] },
+  { topic: 'TOPIC:ELON_TWEETS', patterns: ['ELON_MUSK_OF_TWEETS', 'TWEETS_DECEMBER', 'TWEETS_JANUARY'] },
+  { topic: 'TOPIC:US_EXEC_BRANCH', patterns: ['TRUMP_OUT', 'HEGSETH', 'DOGE'] },
   { topic: 'TOPIC:BOX_OFFICE', patterns: ['TOP_GROSSIN', 'WUTHERING_HEIGHTS', 'AVENGERS'] },
-  { topic: 'TOPIC:NBA_CHAMPION', patterns: ['TRAIL_BLAZERS', '2027_NBA', 'CELTICS', 'LAKERS', 'THUNDER'] },
+  { topic: 'TOPIC:NBA_CHAMPION', patterns: ['TRAIL_BLAZERS', '2027_NBA', 'NBA_FINALS', 'CELTICS', 'LAKERS', 'WARRIORS', 'THUNDER'] },
   { topic: 'TOPIC:BANGLADESH', patterns: ['BANGLADESH', 'HASINA'] },
   { topic: 'TOPIC:VENEZUELA', patterns: ['VENEZUELA', 'MADURO'] },
   { topic: 'TOPIC:KOREA', patterns: ['KOREA', 'PYONGYANG', 'YOON'] },
@@ -389,8 +393,12 @@ export function updateRingBufferAndDrift(ringBufferMap, symbol, book, gammaDrift
   samples = samples.filter((s) => Number.isFinite(s?.p) && nowMs - Number(s?.t ?? 0) <= 6 * HOUR_MS);
 
   if (samples.length === 0) {
+    const seed24h = Math.max(0.005, Math.min(0.995, book.mid - oneDayChange));
+    const seed6h = Math.max(0.005, Math.min(0.995, book.mid - oneDayChange * 0.35 - oneHourChange * 0.65));
     const seed1h = Math.max(0.005, Math.min(0.995, book.mid - oneHourChange));
     const seed15m = Math.max(0.005, Math.min(0.995, book.mid - oneHourChange * 0.35));
+    samples.push({ t: nowMs - 6 * HOUR_MS, p: seed24h, seeded: true });
+    samples.push({ t: nowMs - 2 * HOUR_MS, p: seed6h, seeded: true });
     samples.push({ t: nowMs - HOUR_MS, p: seed1h, seeded: true });
     samples.push({ t: nowMs - 15 * 60_000, p: seed15m, seeded: true });
   }
@@ -412,12 +420,22 @@ export function updateRingBufferAndDrift(ringBufferMap, symbol, book, gammaDrift
   const recentMean = recentSlice.reduce((acc, s) => acc + s.p, 0) / recentSlice.length;
   const shortDrift = (book.microprice * 0.5 + recentMean * 0.5) - basePrice;
 
+  // Kaufman Efficiency Ratio (ER) across recent trajectory window
+  const erWindow = samples.slice(-10);
+  let pathLength = 0;
+  for (let i = 1; i < erWindow.length; i += 1) {
+    pathLength += Math.abs(erWindow[i].p - erWindow[i - 1].p);
+  }
+  const netMove = erWindow.length >= 2 ? Math.abs(erWindow[erWindow.length - 1].p - erWindow[0].p) : 0;
+  const efficiencyRatio = pathLength > 1e-6 ? Math.min(1, netMove / pathLength) : 0;
+
   return {
     sampleCount: samples.length,
     shortDrift,
     hourlyDrift: oneHourChange,
     dailyDrift: oneDayChange,
     microEdge: book.microprice - book.mid,
+    efficiencyRatio,
   };
 }
 
@@ -551,8 +569,8 @@ export async function discoverOpenPredictionUniverse({
   baseUrl = 'https://api.predicted.gg',
   apiKey,
   ringBuffer = {},
-  maxSpread = 0.025,
-  maxGammaPages = 12,
+  maxSpread = 0.030,
+  maxGammaPages = 20,
   nowMs = Date.now(),
 }) {
   const instruments = await fetchOpenPredictedInstruments(baseUrl, apiKey);

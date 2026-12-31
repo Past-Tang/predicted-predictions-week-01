@@ -14,28 +14,30 @@ const COMMIT8_RE = /^[0-9a-f]{8}$/;
 const RACE_ORDER_ID_RE = /^mf1\.[0-9a-f]{8}\.[0-9]+$/;
 const QTY_STEP_DECIMAL_RE = /^[0-9]+(\.[0-9]{1,2})?$/;
 
-// v3 Early Green-Split Profit-Lock Ratchet (evaluated on real mark-at-bid predicted.gg equity!)
+// v4.0 High-Scale Continuous Daily Trailing Profit-Lock (no premature micro-profit halt!)
 export const UTC_PROFIT_RATCHET_TIERS = [
-  { tier: 1, triggerReturn: 0.0022, lockFloorReturn: 0.0010 },
-  { tier: 2, triggerReturn: 0.0045, lockFloorReturn: 0.0028 },
-  { tier: 3, triggerReturn: 0.0080, lockFloorReturn: 0.0055 },
-  { tier: 4, triggerReturn: 0.0140, lockFloorReturn: 0.0105 },
+  { tier: 1, triggerReturn: 0.0220, lockOffset: 0.0060 },
 ];
 
 export const DEFAULT_RISK_CONFIG = {
-  minCashBufferFrac: 0.86,            // Keep >= 86% USD cash reserve (<= 14% = $14,000 max total deployed book)
-  maxContractFrac: 0.012,             // Max 1.2% equity ($1,200) per contract
-  maxPillarCNotionalUsd: 600,         // Restricted Pillar C max $600 (0.6% equity)
-  maxNewNotionalPerCycleUsd: 2_400,   // Max $2,400 new notional opened in any single poll cycle
-  sliceMaxNotionalUsd: 650,           // Staggered $400-$900 slices (2 slices per $1,200 contract -> 14-20 fills)
-  minOrderNotionalUsd: 400,           // Minimum staggered slice notional
-  maxConcurrentEvents: 14,            // Diversified uncorrelated topic slots within 14% book cap
-  carryMidThesisBreakDelta: -0.045,   // -4.5c real mid-probability drop for Pillar B
-  momentumMidStopDelta: -0.030,       // -3.0c real mid-probability drop for Pillar C
-  utcDailyEntryPausePct: -0.0028,     // At -0.28% daily mark equity: pause new entries ONLY (no market dump!)
-  utcDailyMidEmergencyPct: -0.0060,   // Reserve emergency close ONLY for true mid-valued drawdown <= -0.60%
-  staleOrderMaxAgeMs: 15 * 60_000,    // Cancel/refresh unfilled resting race limit orders after 15 minutes
-  orderRejectBackoffMs: 10 * 60_000,  // 10-minute per-symbol backoff after any HTTP 422 order rejection
+  minCashBufferFrac: 0.05,            // Deploy up to 95% of cash (and up to 125% equity when buying power permits)
+  maxTotalDeployedFrac: 1.25,         // Up to 1.25x equity across diversified near-term resolutions when domain BP permits
+  maxContractFrac: 0.075,             // Max 7.5% equity ($7,500) per contract
+  maxTopicFrac: 0.160,                // Max 16.0% equity ($16,000) combined across at most 2 contracts per topic
+  maxContractsPerTopic: 2,            // Up to 2 distinct contracts per macro topic
+  maxPillarCNotionalUsd: 6_000,       // Active ER >= 0.38 momentum max $6,000 per market
+  maxNewNotionalPerCycleUsd: 55_000,  // Deploy idle cash rapidly across diversified Dec-31/Jan-2 settlement wave
+  sliceMaxNotionalUsd: 7_500,         // Up to $7,500 per market (adaptive to 422 volume_cap * 0.88)
+  minOrderNotionalUsd: 500,           // Minimum meaningful order slice
+  maxConcurrentEvents: 24,            // 14-24 diversified near-term contracts
+  carryMidThesisBreakDelta: -0.055,   // -5.5c real mid-probability drop for Pillar B
+  momentumMidStopDelta: -0.035,       // Tight -3.5c adverse mid-move stop for Pillar C
+  dailyTrailArmReturn: 0.0220,        // Arm daily trailing profit-lock ONLY once dayPeakReturn >= +2.20%
+  dailyTrailGiveback: 0.0060,         // Trail continuously at dayPeakReturn - 0.60%
+  utcDailyEntryPausePct: -0.0085,     // Pause new entries at -0.85% daily mark return
+  utcDailyHardMarkStopPct: -0.0110,   // -1.10% hard daily mark-to-market stop shield
+  staleOrderMaxAgeMs: 4 * 60_000,     // Refresh unfilled resting limit orders after 4 minutes during Dec-31 wave
+  orderRejectBackoffMs: 10 * 60_000,  // 10-minute per-symbol backoff on non-volume_cap HTTP 422 rejection
 };
 
 export function currentUtcDay(nowMs = Date.now()) {
@@ -270,29 +272,31 @@ export function evaluateUtcDailySplitGuard(
     botState.dayPeakReturn = dayReturn;
   }
 
-  for (const tierSpec of UTC_PROFIT_RATCHET_TIERS) {
-    if (botState.dayPeakReturn >= tierSpec.triggerReturn && tierSpec.tier > (botState.activeRatchetTier ?? 0)) {
-      botState.activeRatchetTier = tierSpec.tier;
-      botState.lockedFloorReturn = tierSpec.lockFloorReturn;
-    }
+  const trailArm = config.dailyTrailArmReturn ?? DEFAULT_RISK_CONFIG.dailyTrailArmReturn;
+  const trailGiveback = config.dailyTrailGiveback ?? DEFAULT_RISK_CONFIG.dailyTrailGiveback;
+
+  if (botState.dayPeakReturn >= trailArm) {
+    botState.activeRatchetTier = 1;
+    const candidateFloor = botState.dayPeakReturn - trailGiveback;
+    botState.lockedFloorReturn = Math.max(botState.lockedFloorReturn ?? -Infinity, candidateFloor);
   }
 
   const entryPausePct = config.utcDailyEntryPausePct ?? DEFAULT_RISK_CONFIG.utcDailyEntryPausePct;
-  const midEmergencyPct = config.utcDailyMidEmergencyPct ?? DEFAULT_RISK_CONFIG.utcDailyMidEmergencyPct;
+  const hardMarkStopPct = config.utcDailyHardMarkStopPct ?? DEFAULT_RISK_CONFIG.utcDailyHardMarkStopPct;
 
   let liquidateDirectional = false;
   let profitHarvestMode = false;
 
   if (!botState.haltedForUtcDay) {
-    if (dayMidReturn <= midEmergencyPct) {
+    if (dayReturn <= hardMarkStopPct) {
       botState.haltedForUtcDay = true;
       botState.pausedNewEntriesForUtcDay = true;
-      botState.haltReason = `utc_mid_emergency_stop(midRet=${(dayMidReturn * 100).toFixed(2)}%<=${(midEmergencyPct * 100).toFixed(2)}%)`;
+      botState.haltReason = `utc_daily_hard_mark_stop(markRet=${(dayReturn * 100).toFixed(2)}%<=${(hardMarkStopPct * 100).toFixed(2)}%)`;
       liquidateDirectional = true;
     } else if (botState.lockedFloorReturn !== null && dayReturn <= botState.lockedFloorReturn) {
       botState.haltedForUtcDay = true;
       botState.pausedNewEntriesForUtcDay = true;
-      botState.haltReason = `utc_profit_ratchet_tier${botState.activeRatchetTier}_lock(markRet=+${(dayReturn * 100).toFixed(2)}%<=floor=+${(botState.lockedFloorReturn * 100).toFixed(2)}%)`;
+      botState.haltReason = `utc_high_scale_trailing_lock(markRet=+${(dayReturn * 100).toFixed(2)}%<=floor=+${(botState.lockedFloorReturn * 100).toFixed(2)}%,peak=+${(botState.dayPeakReturn * 100).toFixed(2)}%)`;
       liquidateDirectional = true;
       profitHarvestMode = true;
     }
@@ -392,7 +396,7 @@ export function evaluateProtectiveStops({
     const costRef = Number(meta.entryPrice || pos.avgCost || 0);
     if (!(midPrice > 0) || !(costRef > 0)) continue;
 
-    const pillar = meta.pillar || (costRef >= 0.94 ? 'B_CONVERGENCE_CARRY' : 'C_IMBALANCE_MOMENTUM');
+    const pillar = meta.pillar || (costRef >= 0.88 ? 'B_CONVERGENCE_CARRY' : 'C_IMBALANCE_MOMENTUM');
     const midDelta = midPrice - costRef;
 
     // NEVER market-dump Pillar B on bid-ask mark gap; exit ONLY on true mid-price thesis break (-4.5c)
@@ -434,6 +438,7 @@ export function allocateRiskBudgetedEntries({
   rankedSignals,
   equity,
   cash,
+  predictionBuyingPower = null,
   positionsBySymbol,
   openRaceBuyOrders = [],
   contractsBySymbol,
@@ -442,7 +447,10 @@ export function allocateRiskBudgetedEntries({
   nowMs = Date.now(),
   config = DEFAULT_RISK_CONFIG,
 }) {
-  if (!allowNewEntries || !(equity > 0) || !(cash > 0)) {
+  const effectiveAvailableBp = predictionBuyingPower !== null && Number.isFinite(Number(predictionBuyingPower))
+    ? Number(predictionBuyingPower)
+    : cash;
+  if (!allowNewEntries || !(equity > 0) || !(effectiveAvailableBp > 0)) {
     return { approvedOrders: [], remainingDeployableCash: 0, remainingCycleBudgetUsd: 0, activeEventsCount: 0 };
   }
 
@@ -454,7 +462,7 @@ export function allocateRiskBudgetedEntries({
     }
   }
 
-  // Reserve >= 86% USD cash at all times (<= 14% = $14,000 max total deployed book)
+  // Deploy 85%-95% of equity (or up to 1.25x equity if prediction domain buying power exceeds cash)
   const openOrdersReservedUsd = (openRaceBuyOrders ?? []).reduce((acc, o) => {
     const remQty = Math.max(0, Number(o.qty ?? 0) - Number(o.filled_qty ?? 0));
     const limPx = Number(o.limit_price ?? 0);
@@ -462,65 +470,81 @@ export function allocateRiskBudgetedEntries({
   }, 0);
 
   const minCashReserveFrac = config.minCashBufferFrac ?? DEFAULT_RISK_CONFIG.minCashBufferFrac;
+  const maxDeployedFrac = config.maxTotalDeployedFrac ?? DEFAULT_RISK_CONFIG.maxTotalDeployedFrac ?? (1 - minCashReserveFrac);
   const minCashReserve = equity * minCashReserveFrac;
-  const maxTotalDeployedBookUsd = equity * (1 - minCashReserveFrac);
+  const maxTotalDeployedBookUsd = equity * maxDeployedFrac;
 
   let currentInvestedUsd = 0;
-  for (const [symbol, pos] of positionsBySymbol.entries()) {
-    if (!(pos.qty > 0) || isProtectedBindOrder(pos)) continue;
-    const c = contractsBySymbol.get(symbol);
-    const refPx = c?.book?.mid ?? pos.markPrice ?? pos.avgCost ?? 0.5;
-    currentInvestedUsd += pos.qty * refPx;
-  }
-
-  const bookCapRemainingUsd = Math.max(0, maxTotalDeployedBookUsd - currentInvestedUsd - openOrdersReservedUsd);
-  let deployableCash = Math.min(bookCapRemainingUsd, Math.max(0, cash - openOrdersReservedUsd - minCashReserve));
-  let cycleBudgetUsd = Math.min(
-    deployableCash,
-    config.maxNewNotionalPerCycleUsd ?? DEFAULT_RISK_CONFIG.maxNewNotionalPerCycleUsd,
-  );
-  const maxPerContractUsd = equity * (config.maxContractFrac ?? DEFAULT_RISK_CONFIG.maxContractFrac);
-  const maxPillarCUsd = Math.min(config.maxPillarCNotionalUsd ?? DEFAULT_RISK_CONFIG.maxPillarCNotionalUsd, equity * 0.006);
-  const sliceMaxUsd = config.sliceMaxNotionalUsd ?? DEFAULT_RISK_CONFIG.sliceMaxNotionalUsd;
-  const maxEvents = config.maxConcurrentEvents ?? DEFAULT_RISK_CONFIG.maxConcurrentEvents;
-  const minOrderUsd = config.minOrderNotionalUsd ?? DEFAULT_RISK_CONFIG.minOrderNotionalUsd;
-
-  const symbolsWithOpenBuy = new Set((openRaceBuyOrders ?? []).map((o) => String(o.symbol)));
-  const activeCorrelationGroups = new Set();
-  const activeTopicToSymbol = new Map();
+  const topicExposureUsd = new Map();
+  const topicSymbolsMap = new Map();
+  const activeMarkets = new Set();
 
   for (const [symbol, pos] of positionsBySymbol.entries()) {
     if (!(pos.qty > 0) || isProtectedBindOrder(pos)) continue;
     const c = contractsBySymbol.get(symbol);
     const split = splitPredictionSymbol(symbol);
-    activeCorrelationGroups.add(c?.correlationGroupId || pos.eventId || split?.marketKey || symbol);
+    const refPx = c?.book?.mid ?? pos.markPrice ?? pos.avgCost ?? 0.5;
+    const valUsd = pos.qty * refPx;
+    currentInvestedUsd += valUsd;
+
+    const mKey = c?.marketKey || split?.marketKey || symbol;
+    activeMarkets.add(mKey);
     const tKey = c?.topicKey || extractTopicEntityKey(symbol, c?.name, c?.marketSlug);
-    activeTopicToSymbol.set(tKey, symbol);
+    topicExposureUsd.set(tKey, (topicExposureUsd.get(tKey) ?? 0) + valUsd);
+    const symSet = topicSymbolsMap.get(tKey) ?? new Set();
+    symSet.add(symbol);
+    topicSymbolsMap.set(tKey, symSet);
   }
-  for (const sym of symbolsWithOpenBuy) {
+
+  const symbolsWithOpenBuy = new Set((openRaceBuyOrders ?? []).map((o) => String(o.symbol)));
+  for (const o of openRaceBuyOrders ?? []) {
+    const sym = String(o.symbol);
     const c = contractsBySymbol.get(sym);
     const split = splitPredictionSymbol(sym);
-    activeCorrelationGroups.add(c?.correlationGroupId || split?.marketKey || sym);
+    const remQty = Math.max(0, Number(o.qty ?? 0) - Number(o.filled_qty ?? 0));
+    const limPx = Number(o.limit_price ?? 0.5);
+    const valUsd = remQty * limPx;
+    activeMarkets.add(c?.marketKey || split?.marketKey || sym);
     const tKey = c?.topicKey || extractTopicEntityKey(sym, c?.name, c?.marketSlug);
-    if (!activeTopicToSymbol.has(tKey)) {
-      activeTopicToSymbol.set(tKey, sym);
-    }
+    topicExposureUsd.set(tKey, (topicExposureUsd.get(tKey) ?? 0) + valUsd);
+    const symSet = topicSymbolsMap.get(tKey) ?? new Set();
+    symSet.add(sym);
+    topicSymbolsMap.set(tKey, symSet);
   }
+
+  const bookCapRemainingUsd = Math.max(0, maxTotalDeployedBookUsd - currentInvestedUsd - openOrdersReservedUsd);
+  const bpRemainingUsd = Math.max(0, effectiveAvailableBp - openOrdersReservedUsd - minCashReserve);
+  let deployableCash = Math.min(bookCapRemainingUsd, bpRemainingUsd);
+  let cycleBudgetUsd = Math.min(
+    deployableCash,
+    config.maxNewNotionalPerCycleUsd ?? DEFAULT_RISK_CONFIG.maxNewNotionalPerCycleUsd,
+  );
+  const maxPerContractUsd = equity * (config.maxContractFrac ?? DEFAULT_RISK_CONFIG.maxContractFrac);
+  const maxPerTopicUsd = equity * (config.maxTopicFrac ?? DEFAULT_RISK_CONFIG.maxTopicFrac ?? 0.145);
+  const maxContractsPerTopic = config.maxContractsPerTopic ?? DEFAULT_RISK_CONFIG.maxContractsPerTopic ?? 2;
+  const maxPillarCUsd = Math.min(maxPerContractUsd, config.maxPillarCNotionalUsd ?? DEFAULT_RISK_CONFIG.maxPillarCNotionalUsd);
+  const sliceMaxUsd = config.sliceMaxNotionalUsd ?? DEFAULT_RISK_CONFIG.sliceMaxNotionalUsd;
+  const maxEvents = config.maxConcurrentEvents ?? DEFAULT_RISK_CONFIG.maxConcurrentEvents;
+  const minOrderUsd = config.minOrderNotionalUsd ?? DEFAULT_RISK_CONFIG.minOrderNotionalUsd;
 
   const approvedOrders = [];
 
   for (const sig of rankedSignals) {
     if (cycleBudgetUsd < minOrderUsd || deployableCash < minOrderUsd) break;
 
+    const sigMarketKey = sig.marketKey || sig.correlationGroupId;
     const sigTopic = sig.topicKey || extractTopicEntityKey(sig.symbol ?? sig.yesSymbol);
-    const isAlreadyHeldGroup = activeCorrelationGroups.has(sig.correlationGroupId);
-    const existingTopicOwner = activeTopicToSymbol.get(sigTopic);
-    if (!isAlreadyHeldGroup && !existingTopicOwner && activeCorrelationGroups.size >= maxEvents) {
+    const isAlreadyHeldMarket = activeMarkets.has(sigMarketKey);
+    if (!isAlreadyHeldMarket && activeMarkets.size >= maxEvents) {
       continue;
     }
 
+    const curTopicUsd = topicExposureUsd.get(sigTopic) ?? 0;
+    const curTopicSyms = topicSymbolsMap.get(sigTopic) ?? new Set();
+    const roomOnTopicUsd = Math.max(0, maxPerTopicUsd - curTopicUsd);
+
     if (sig.pillar === 'A_COMPLEMENT_ARB') {
-      if (isAlreadyHeldGroup || existingTopicOwner) continue;
+      if (isAlreadyHeldMarket) continue;
       if (symbolsWithOpenBuy.has(sig.yesSymbol) || symbolsWithOpenBuy.has(sig.noSymbol)) continue;
       if (isSymbolInOrderBackoff(botState, sig.yesSymbol, nowMs) || isSymbolInOrderBackoff(botState, sig.noSymbol, nowMs)) {
         continue;
@@ -568,8 +592,7 @@ export function allocateRiskBudgetedEntries({
       );
       deployableCash -= pairCost;
       cycleBudgetUsd -= pairCost;
-      activeCorrelationGroups.add(sig.correlationGroupId);
-      activeTopicToSymbol.set(sigTopic, sig.yesSymbol);
+      activeMarkets.add(sigMarketKey);
       continue;
     }
 
@@ -578,17 +601,18 @@ export function allocateRiskBudgetedEntries({
     if (symbolsWithOpenBuy.has(sig.symbol)) continue;
     if (isSymbolInOrderBackoff(botState, sig.symbol, nowMs)) continue;
 
-    // Enforce strict max 1 contract per country/person/bill topic (allow second slice ONLY on the exact same held symbol)
     const heldPos = positionsBySymbol.get(sig.symbol);
-    if (isAlreadyHeldGroup && !heldPos) continue;
-    if (existingTopicOwner && existingTopicOwner !== sig.symbol) continue;
+    // Block opposite-leg stacking on the same binary market, and cap distinct contracts per topic
+    if (isAlreadyHeldMarket && !heldPos) continue;
+    if (!curTopicSyms.has(sig.symbol) && curTopicSyms.size >= maxContractsPerTopic) continue;
+    if (roomOnTopicUsd < minOrderUsd) continue;
 
     const perContractLimitUsd = sig.pillar === 'C_IMBALANCE_MOMENTUM'
       ? Math.min(maxPerContractUsd, maxPillarCUsd)
       : maxPerContractUsd;
     const existingValue = (heldPos?.qty ?? 0) * contract.book.mid;
     const roomOnContract = Math.max(0, perContractLimitUsd - existingValue);
-    const allocUsd = Math.min(sig.targetUsd, sliceMaxUsd, roomOnContract, deployableCash, cycleBudgetUsd);
+    const allocUsd = Math.min(sig.targetUsd, sliceMaxUsd, roomOnContract, roomOnTopicUsd, deployableCash, cycleBudgetUsd);
     if (allocUsd < minOrderUsd) continue;
 
     const unitLimitPrice = Number(sig.limitPrice ?? contract.book.bestAsk);
@@ -612,14 +636,16 @@ export function allocateRiskBudgetedEntries({
     });
     deployableCash -= finalEstUsd;
     cycleBudgetUsd -= finalEstUsd;
-    activeCorrelationGroups.add(sig.correlationGroupId);
-    activeTopicToSymbol.set(sigTopic, sig.symbol);
+    activeMarkets.add(sigMarketKey);
+    topicExposureUsd.set(sigTopic, curTopicUsd + finalEstUsd);
+    curTopicSyms.add(sig.symbol);
+    topicSymbolsMap.set(sigTopic, curTopicSyms);
   }
 
   return {
     approvedOrders,
     remainingDeployableCash: deployableCash,
     remainingCycleBudgetUsd: cycleBudgetUsd,
-    activeEventsCount: activeCorrelationGroups.size,
+    activeEventsCount: activeMarkets.size,
   };
 }

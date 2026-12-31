@@ -56,6 +56,21 @@ async function predictedApiJson(baseUrl, apiKey, path, init = {}) {
   throw new Error(`Exhausted retries for ${path}`);
 }
 
+export function extractVolumeCapMaxQty(errorMessage) {
+  const idx = String(errorMessage ?? '').indexOf('{');
+  if (idx < 0) return null;
+  try {
+    const parsed = JSON.parse(String(errorMessage).slice(idx));
+    if (parsed?.details?.reason === 'volume_cap') {
+      const maxQty = Number(parsed.details.max_qty);
+      if (Number.isFinite(maxQty) && maxQty > 0) return maxQty;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function parseCliFlags(argv) {
   const args = new Set(argv.slice(2));
   return {
@@ -76,6 +91,8 @@ export async function runCycle(runtime) {
 
   const equity = Number(account.equity ?? 0);
   const cash = Number(account.cash ?? 0);
+  const cashReservedDomain = (account.domains ?? []).find((d) => d.domain === 'cash_reserved');
+  const predictionBuyingPower = Number(cashReservedDomain?.buying_power ?? account.cash ?? 0);
   if (!(equity > 0)) {
     throw new Error(`Invalid account equity: ${account.equity}`);
   }
@@ -107,8 +124,8 @@ export async function runCycle(runtime) {
     baseUrl,
     apiKey,
     ringBuffer: botState.ringBuffer,
-    maxSpread: 0.015,
-    maxGammaPages: 12,
+    maxSpread: 0.030,
+    maxGammaPages: 20,
   });
 
   // 2) Compute true mid-valued equity & evaluate two-stage UTC calendar-day split guard
@@ -184,10 +201,12 @@ export async function runCycle(runtime) {
 
   const postExitPositions = new Map(positionsBySymbol);
   let projectedCash = cash;
+  let projectedBp = predictionBuyingPower;
   for (const ex of allExits) {
     const c = universe.contractsBySymbol.get(ex.symbol);
     const estProceeds = ex.qty * (c?.book?.bestBid ?? postExitPositions.get(ex.symbol)?.avgCost ?? 0);
     projectedCash += estProceeds;
+    projectedBp += estProceeds;
     postExitPositions.delete(ex.symbol);
   }
 
@@ -195,6 +214,7 @@ export async function runCycle(runtime) {
     rankedSignals: ranked,
     equity,
     cash: projectedCash,
+    predictionBuyingPower: projectedBp,
     positionsBySymbol: postExitPositions,
     openRaceBuyOrders: remainingOpenBuys,
     contractsBySymbol: universe.contractsBySymbol,
@@ -254,7 +274,32 @@ export async function runCycle(runtime) {
         `  [EXIT] SELL ${req.qty} ${req.symbol} ${useLimit ? `@ ${req.limit_price}` : '(mkt)'} id=${req.client_order_id} order=${accepted.receipt?.order_id ?? ''} reason=${ex.reason}`,
       );
     } catch (err) {
-      if (String(err.message).includes('HTTP 422')) {
+      const volCapMaxQty = extractVolumeCapMaxQty(err.message);
+      if (volCapMaxQty !== null) {
+        const downsizedExit = formatOrderQty(volCapMaxQty * 0.88, c?.qtyIncrement ?? 0.01, c?.minQty ?? 5);
+        if (downsizedExit) {
+          botState.seq += 1;
+          const retryExit = {
+            ...req,
+            client_order_id: `mf1.${commit8}.${botState.seq}`,
+            qty: downsizedExit.qtyText,
+          };
+          assertPredictionOrderSafe(retryExit, commit8, dryRun);
+          try {
+            const retryAcc = await predictedApiJson(baseUrl, apiKey, '/v1/orders', {
+              method: 'POST',
+              body: JSON.stringify(retryExit),
+            });
+            ordersSubmitted += 1;
+            console.log(
+              `  [EXIT DOWNSIZED 0.88x VOL_CAP] SELL ${retryExit.qty} ${retryExit.symbol} id=${retryExit.client_order_id} order=${retryAcc.receipt?.order_id ?? ''}`,
+            );
+            continue;
+          } catch (retryErr) {
+            console.error(`  [EXIT RETRY REFUSED] ${req.symbol}: ${retryErr.message}`);
+          }
+        }
+      } else if (String(err.message).includes('HTTP 422')) {
         recordOrderRejectBackoff(botState, ex.symbol, Date.now(), riskConfig);
       }
       console.error(`  [EXIT REFUSED] ${req.symbol}: ${err.message}`);
@@ -308,10 +353,42 @@ export async function runCycle(runtime) {
         `  [ENTRY] [${entry.pillar}:${entry.executionStyle}] BUY ${req.qty} ${req.symbol} @ ${req.limit_price ?? 'mkt'} (~$${entry.estimatedUsd.toFixed(2)}) id=${req.client_order_id} order=${accepted.receipt?.order_id ?? ''}`,
       );
     } catch (err) {
-      if (String(err.message).includes('HTTP 422')) {
+      const volCapMaxQty = extractVolumeCapMaxQty(err.message);
+      if (volCapMaxQty !== null) {
+        const downsized = formatOrderQty(volCapMaxQty * 0.88, c?.qtyIncrement ?? 0.01, c?.minQty ?? 5);
+        if (downsized && downsized.qty * entry.entryPriceRef >= 100) {
+          botState.seq += 1;
+          const retryReq = {
+            ...req,
+            client_order_id: `mf1.${commit8}.${botState.seq}`,
+            qty: downsized.qtyText,
+          };
+          assertPredictionOrderSafe(retryReq, commit8, dryRun);
+          try {
+            const retryAcc = await predictedApiJson(baseUrl, apiKey, '/v1/orders', {
+              method: 'POST',
+              body: JSON.stringify(retryReq),
+            });
+            ordersSubmitted += 1;
+            botState.positionsMeta[entry.symbol] = {
+              pillar: entry.pillar,
+              executionStyle: entry.executionStyle,
+              entryPrice: entry.entryPriceRef,
+              peakBid: entry.entryPriceRef,
+              openedAt: nowIso,
+            };
+            console.log(
+              `  [ENTRY DOWNSIZED 0.88x VOL_CAP] BUY ${retryReq.qty} ${retryReq.symbol} @ ${retryReq.limit_price ?? 'mkt'} id=${retryReq.client_order_id} order=${retryAcc.receipt?.order_id ?? ''}`,
+            );
+            continue;
+          } catch (retryErr) {
+            console.error(`  [ENTRY RETRY REFUSED] ${entry.symbol}: ${retryErr.message}`);
+          }
+        }
+      } else if (String(err.message).includes('HTTP 422')) {
         recordOrderRejectBackoff(botState, entry.symbol, Date.now(), riskConfig);
       }
-      console.error(`  [ENTRY REFUSED] ${req.symbol}: ${err.message}`);
+      console.error(`  [ENTRY REFUSED] ${entry.symbol}: ${err.message}`);
     }
   }
 
@@ -357,7 +434,7 @@ async function main() {
   };
 
   console.log(
-    `Bayes Resolution Arb v3 initialized (mode=${flags.dryRun ? 'DRY-RUN (0 orders sent)' : `LIVE commit8=${commit8}`}, poll=${pollSec}s)`,
+    `Bayes Resolution Arb v4.0 initialized (mode=${flags.dryRun ? 'DRY-RUN (0 orders sent)' : `LIVE commit8=${commit8}`}, poll=${pollSec}s)`,
   );
 
   while (true) {
