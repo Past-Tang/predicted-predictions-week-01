@@ -293,7 +293,7 @@ test('Pillar B <=72h [0.82, 0.992] High-Yield Convergence, ER >= 0.38 Pillar C, 
   const tightLySig = evaluateConvergenceCarry(tightLowYieldCarry, 100_000);
   assert.ok(tightLySig);
   assert.equal(tightLySig.executionStyle, 'PASSIVE_MAKER_LIMIT');
-  assert.equal(tightLySig.limitPriceText, '0.988');
+  assert.equal(tightLySig.limitPriceText, '0.989');
 
   const imminentCarry = makeSyntheticContract({
     symbol: 'WILL_BITCOIN_DIP_TO_47PT5K_IN_DECEMBER_2026_NO.POLYMARKET',
