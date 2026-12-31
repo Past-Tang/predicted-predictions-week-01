@@ -567,15 +567,18 @@ export function buildRankedSignals({ contracts, eventPairs, equity, config = {} 
   ].sort((a, b) => b.score - a.score);
 
   const seenMarkets = new Set();
+  const seenCorrelationGroups = new Set();
   const topicCounts = new Map();
   const ranked = [];
   for (const sig of merged) {
     const mKey = sig.marketKey || sig.correlationGroupId;
+    const gKey = sig.correlationGroupId || mKey;
     const tKey = sig.topicKey || extractTopicEntityKey(sig.symbol ?? sig.yesSymbol);
-    if (seenMarkets.has(mKey)) continue;
+    if (seenMarkets.has(mKey) || seenCorrelationGroups.has(gKey)) continue;
     const curTopicCount = topicCounts.get(tKey) ?? 0;
     if (curTopicCount >= maxContractsPerTopic) continue;
     seenMarkets.add(mKey);
+    seenCorrelationGroups.add(gKey);
     topicCounts.set(tKey, curTopicCount + 1);
     ranked.push({ ...sig, topicKey: tKey });
   }

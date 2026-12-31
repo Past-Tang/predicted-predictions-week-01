@@ -478,6 +478,7 @@ export function allocateRiskBudgetedEntries({
   const topicExposureUsd = new Map();
   const topicSymbolsMap = new Map();
   const activeMarkets = new Set();
+  const activeCorrelationGroups = new Set();
 
   for (const [symbol, pos] of positionsBySymbol.entries()) {
     if (!(pos.qty > 0) || isProtectedBindOrder(pos)) continue;
@@ -489,6 +490,7 @@ export function allocateRiskBudgetedEntries({
 
     const mKey = c?.marketKey || split?.marketKey || symbol;
     activeMarkets.add(mKey);
+    activeCorrelationGroups.add(c?.correlationGroupId || pos.eventId || mKey);
     const tKey = c?.topicKey || extractTopicEntityKey(symbol, c?.name, c?.marketSlug);
     topicExposureUsd.set(tKey, (topicExposureUsd.get(tKey) ?? 0) + valUsd);
     const symSet = topicSymbolsMap.get(tKey) ?? new Set();
@@ -504,7 +506,9 @@ export function allocateRiskBudgetedEntries({
     const remQty = Math.max(0, Number(o.qty ?? 0) - Number(o.filled_qty ?? 0));
     const limPx = Number(o.limit_price ?? 0.5);
     const valUsd = remQty * limPx;
-    activeMarkets.add(c?.marketKey || split?.marketKey || sym);
+    const mKey = c?.marketKey || split?.marketKey || sym;
+    activeMarkets.add(mKey);
+    activeCorrelationGroups.add(c?.correlationGroupId || mKey);
     const tKey = c?.topicKey || extractTopicEntityKey(sym, c?.name, c?.marketSlug);
     topicExposureUsd.set(tKey, (topicExposureUsd.get(tKey) ?? 0) + valUsd);
     const symSet = topicSymbolsMap.get(tKey) ?? new Set();
@@ -602,8 +606,9 @@ export function allocateRiskBudgetedEntries({
     if (isSymbolInOrderBackoff(botState, sig.symbol, nowMs)) continue;
 
     const heldPos = positionsBySymbol.get(sig.symbol);
-    // Block opposite-leg stacking on the same binary market, and cap distinct contracts per topic
-    if (isAlreadyHeldMarket && !heldPos) continue;
+    const sigGroup = sig.correlationGroupId || sigMarketKey;
+    // Block opposite-leg or same neg_risk_group_id stacking, and cap distinct contracts per topic
+    if ((isAlreadyHeldMarket || activeCorrelationGroups.has(sigGroup)) && !heldPos) continue;
     if (!curTopicSyms.has(sig.symbol) && curTopicSyms.size >= maxContractsPerTopic) continue;
     if (roomOnTopicUsd < minOrderUsd) continue;
 
@@ -637,6 +642,7 @@ export function allocateRiskBudgetedEntries({
     deployableCash -= finalEstUsd;
     cycleBudgetUsd -= finalEstUsd;
     activeMarkets.add(sigMarketKey);
+    activeCorrelationGroups.add(sigGroup);
     topicExposureUsd.set(sigTopic, curTopicUsd + finalEstUsd);
     curTopicSyms.add(sig.symbol);
     topicSymbolsMap.set(sigTopic, curTopicSyms);

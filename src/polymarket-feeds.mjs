@@ -415,8 +415,8 @@ export function updateRingBufferAndDrift(ringBufferMap, symbol, book, gammaDrift
   }
   ringBufferMap[symbol] = samples;
 
-  const recentSlice = samples.slice(-4);
-  const basePrice = samples[Math.max(0, samples.length - 5)]?.p ?? samples[0].p;
+  const recentSlice = samples.slice(-2);
+  const basePrice = samples[Math.max(0, samples.length - 3)]?.p ?? samples[0].p;
   const recentMean = recentSlice.reduce((acc, s) => acc + s.p, 0) / recentSlice.length;
   const shortDrift = (book.microprice * 0.5 + recentMean * 0.5) - basePrice;
 
