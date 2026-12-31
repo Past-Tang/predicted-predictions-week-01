@@ -7,6 +7,7 @@
 import {
   RACE_IN_WINDOW_RESOLUTION_CUTOFF_MS,
   computeInsideSpreadMakerBuy,
+  computePassiveMakerGtcBuy,
   estimateSharesFill,
   extractTopicEntityKey,
   formatOrderQty,
@@ -184,9 +185,11 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
   );
   const imminent72h = resolvesInWindow || contract.daysToEnd <= 3.25;
 
-  const minPrice = imminent72h ? (config.carryImminentMinPrice ?? 0.82) : (config.carrySecondaryMinPrice ?? 0.88);
-  const maxPrice = imminent72h ? (config.carryImminentMaxPrice ?? 0.992) : (config.carryMaxPrice ?? 0.986);
-  const maxSpread = imminent72h ? (config.carryMaxSpread ?? 0.025) : (config.carrySecondaryMaxSpread ?? 0.010);
+  const minPrice = imminent72h ? (config.carryImminentMinPrice ?? 0.82) : (config.carrySecondaryMinPrice ?? 0.84);
+  const maxPrice = imminent72h ? (config.carryImminentMaxPrice ?? 0.994) : (config.carryMaxPrice ?? 0.986);
+  const maxSpread = imminent72h ? (config.carryMaxSpread ?? 0.030) : (config.carrySecondaryMaxSpread ?? 0.030);
+  const maxCrossAskSpread = config.maxCrossAskSpread ?? 0.007;
+  const minCrossAskNetYield = config.minCrossAskNetYield ?? 0.016;
   const minVolume24h = config.carryMinVolume24h ?? 10_000;
   const minNearBidUsd = config.carryMinNearBidUsd ?? 1_500;
   const sliceMaxUsd = config.sliceMaxNotionalUsd ?? 7_500;
@@ -203,37 +206,34 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
   const hourlyDrift = drift?.hourlyDrift ?? 0;
   const dailyDrift = drift?.dailyDrift ?? 0;
 
-  // Require zero/bounded adverse momentum; reject active breaking-news drops
+  // Require zero/bounded adverse momentum; allow 45d..115d ONLY on active upward catalyst or ultra-tight <=0.3c passive maker
   if (shortDrift < -0.0045 || hourlyDrift < -0.006) return null;
-  if (!imminent72h && contract.daysToEnd > 45) return null;
-  if (book.bestBid < 0.90 && (hourlyDrift < 0 || dailyDrift < -0.015)) return null;
+  if (!imminent72h) {
+    if (contract.daysToEnd > 115) return null;
+    if (contract.daysToEnd > 45 && !(hourlyDrift >= 0.002 || book.spread <= 0.003)) return null;
+  }
+  if (book.bestBid < 0.89 && (hourlyDrift < 0 || dailyDrift < -0.020)) return null;
 
-  // Accept solid absolute bid wall (>= $2,500 on <=72h year-end resolutions, or >= $8,000 / >= 0.45x ratio otherwise)
   const hasSolidBidSupport =
     book.depthRatio >= 0.45 ||
     book.bidDepthNearUsd >= (imminent72h ? 2_500 : 8_000);
   if (!hasSolidBidSupport) return null;
 
-  // Cross ask directly on tight imminent Dec-31/Jan-1/Jan-2 settlements so capital deploys immediately without missing 28h wave
-  const resolutionGainFromAsk = 1.0 - book.bestAsk;
-  const tightSlipUsd = maxBuyUsdWithinSlippage(book.asks, imminent72h ? 0.003 : 0.0012);
-  const canTakeImminentAsk =
+  // v4.1 Iron Rule: ONLY cross the ask immediately when spread <= 0.007 (0.7c) AND net yield to $1.00 >= +1.6%!
+  // Whenever 0.007 < spread <= 0.030 (or tight low-yield >0.984 books), post passive maker GTC buy at bid + 0.001 (<= 0.1c mark shock!)
+  const netYieldFromAsk = (1.0 - book.bestAsk) / book.bestAsk;
+  const tightSlipUsd = maxBuyUsdWithinSlippage(book.asks, 0.002);
+  const canTakeTightHighYieldAsk =
+    book.spread <= maxCrossAskSpread + 1e-9 &&
+    netYieldFromAsk >= minCrossAskNetYield - 1e-9 &&
     book.bestAsk >= minPrice &&
     book.bestAsk <= maxPrice &&
     tightSlipUsd >= minSliceUsd &&
-    ((book.spread <= 0.003 + 1e-9 && resolutionGainFromAsk >= 3 * book.spread - 1e-9) ||
-      (imminent72h && book.spread <= 0.010 + 1e-9 && resolutionGainFromAsk >= 3.2 * book.spread && hourlyDrift >= 0));
+    (imminent72h || book.spread <= 0.003 + 1e-9);
 
-  // For wider (0.4c..2.5c) books, quote inside-spread at bid + 40% of spread to capture fast maker fills
-  let quoteObj;
-  if (canTakeImminentAsk) {
-    quoteObj = formatTickLimitPrice(book.bestAsk, contract.priceIncrement, 'nearest');
-  } else if (book.spread >= 3 * contract.priceIncrement) {
-    const insideTarget = Math.min(book.bestAsk - contract.priceIncrement, book.bestBid + 0.40 * book.spread);
-    quoteObj = formatTickLimitPrice(insideTarget, contract.priceIncrement, 'floor');
-  } else {
-    quoteObj = computeInsideSpreadMakerBuy(book.bestBid, book.bestAsk, contract.priceIncrement);
-  }
+  const quoteObj = canTakeTightHighYieldAsk
+    ? formatTickLimitPrice(book.bestAsk, contract.priceIncrement, 'nearest')
+    : computePassiveMakerGtcBuy(book.bestBid, book.bestAsk, contract.priceIncrement);
 
   const entryRefPrice = quoteObj.price;
   if (entryRefPrice < minPrice - 1e-9 || entryRefPrice > maxPrice + 1e-9) return null;
@@ -248,10 +248,9 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
   const timeDecayBoost = 1 / Math.sqrt(effectiveDays);
   const inWindowSettlementBonus = imminent72h ? 6.0 : 0;
 
-  // Full conviction sizing up to $7,500 per market on imminent high-certainty resolutions
   const convictionScale = imminent72h ? 1.0 : 0.80;
   const rawSliceUsd = Math.min(equity * maxContractFrac * convictionScale, sliceMaxUsd);
-  const depthCapUsd = canTakeImminentAsk
+  const depthCapUsd = canTakeTightHighYieldAsk
     ? Math.min(rawSliceUsd, Math.max(tightSlipUsd, book.askDepthNearUsd * 0.55))
     : Math.max(minSliceUsd + 250, book.bidDepthNearUsd * 0.85);
   const desiredUsd = Math.min(rawSliceUsd, depthCapUsd);
@@ -262,7 +261,7 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
   const targetUsd = formattedQty.qty * entryRefPrice;
   if (targetUsd < minSliceUsd) return null;
 
-  const executionStyle = canTakeImminentAsk ? 'CROSS_ULTRA_TIGHT_ASK' : 'PASSIVE_MAKER_LIMIT';
+  const executionStyle = canTakeTightHighYieldAsk ? 'CROSS_TIGHT_HIGH_YIELD_ASK' : 'PASSIVE_MAKER_LIMIT';
   const score =
     2.5 +
     inWindowSettlementBonus +
@@ -286,6 +285,9 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
     resolvesInWindow: imminent72h,
     limitPrice: entryRefPrice,
     limitPriceText: quoteObj.priceText,
+    entryBidAtOpen: book.bestBid,
+    entryAskAtOpen: book.bestAsk,
+    entrySpreadAtOpen: book.spread,
     targetUsd,
     targetShares: formattedQty.qty,
     targetSharesText: formattedQty.qtyText,
@@ -293,7 +295,7 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
     posteriorProb: bayes.posteriorProb,
     spread: book.spread,
     score,
-    rationale: `carry(${canTakeImminentAsk ? 'imminent-ask' : 'inside-maker'}${imminent72h ? ',<=72h-settle' : ''}) px=${quoteObj.priceText} yield=+${(pullToParYield * 100).toFixed(2)}% spr=${book.spread.toFixed(3)} dte=${contract.daysToEnd.toFixed(1)}d topic=${topicKey}`,
+    rationale: `carry(${canTakeTightHighYieldAsk ? 'tight-ask<=0.7c' : 'passive-maker<=0.1c-shock'}${imminent72h ? ',<=72h-settle' : ''}) px=${quoteObj.priceText} bid=${book.bestBid.toFixed(3)} ask=${book.bestAsk.toFixed(3)} yield=+${(pullToParYield * 100).toFixed(2)}% spr=${book.spread.toFixed(3)} dte=${contract.daysToEnd.toFixed(1)}d topic=${topicKey}`,
   };
 }
 
@@ -305,7 +307,8 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
 export function evaluateImbalanceMomentum(contract, equity, config = {}) {
   const minPrice = config.momMinPrice ?? 0.55;
   const maxPrice = config.momMaxPrice ?? 0.88;
-  const maxSpread = config.momMaxSpread ?? 0.015;
+  const maxSpread = config.momMaxSpread ?? 0.025;
+  const maxCrossAskSpread = config.maxCrossAskSpread ?? 0.007;
   const minEfficiencyRatio = config.momMinEfficiencyRatio ?? 0.38;
   const minVolume24h = config.momMinVolume24h ?? 30_000;
   const minNearBidUsd = config.momMinNearBidUsd ?? 1_500;
@@ -317,30 +320,33 @@ export function evaluateImbalanceMomentum(contract, equity, config = {}) {
   if (book.spread > maxSpread + 1e-9) return null;
   if (book.bidDepthNearUsd < minNearBidUsd) return null;
   if (contract.volume24hr < minVolume24h) return null;
-  if (contract.daysToEnd > 120) return null;
+  if (contract.daysToEnd > 60) return null;
 
   const shortDrift = drift?.shortDrift ?? 0;
   const hourlyDrift = drift?.hourlyDrift ?? 0;
   const dailyDrift = drift?.dailyDrift ?? 0;
   const er = drift?.efficiencyRatio ?? (Math.abs(hourlyDrift) >= 0.008 ? 0.45 : 0);
 
-  // Require ER >= 0.38 clean trend efficiency + positive upward momentum & orderbook support
   if (er < minEfficiencyRatio) return null;
   const positiveBreakout =
     (shortDrift >= 0.002 && hourlyDrift >= 0.004) ||
-    (hourlyDrift >= 0.008 && dailyDrift >= 0.010) ||
+    (hourlyDrift >= 0.008 && shortDrift >= 0) ||
     (book.depthRatio >= 1.65 && shortDrift >= 0.001 && hourlyDrift >= 0);
   if (!positiveBreakout) return null;
   if (book.depthRatio < 0.35 && book.bidDepthNearUsd < 8_000) return null;
 
-  const canTakeTightBreakout = book.spread <= 0.004 && hourlyDrift >= 0.010;
+  const bayes = computeBayesianPosterior(contract);
+  const netYieldToPar = (1.0 - book.bestAsk) / book.bestAsk;
+  const canTakeTightBreakout =
+    book.spread <= maxCrossAskSpread + 1e-9 &&
+    netYieldToPar >= 0.016 &&
+    hourlyDrift >= 0.010 &&
+    (bayes.posteriorProb - book.bestAsk) / book.bestAsk >= 0.016;
+
   const quoteObj = canTakeTightBreakout
     ? formatTickLimitPrice(book.bestAsk, contract.priceIncrement, 'nearest')
-    : book.spread >= 3 * contract.priceIncrement
-      ? formatTickLimitPrice(Math.min(book.bestAsk - contract.priceIncrement, book.bestBid + 0.35 * book.spread), contract.priceIncrement, 'floor')
-      : computeInsideSpreadMakerBuy(book.bestBid, book.bestAsk, contract.priceIncrement);
+    : computePassiveMakerGtcBuy(book.bestBid, book.bestAsk, contract.priceIncrement);
 
-  const bayes = computeBayesianPosterior(contract);
   const desiredUsd = Math.min(maxPillarCUsd, Math.max(minSliceUsd + 100, book.bidDepthNearUsd * 0.45));
   if (desiredUsd < minSliceUsd) return null;
 
@@ -370,6 +376,9 @@ export function evaluateImbalanceMomentum(contract, equity, config = {}) {
     topicKey,
     limitPrice: quoteObj.price,
     limitPriceText: quoteObj.priceText,
+    entryBidAtOpen: book.bestBid,
+    entryAskAtOpen: book.bestAsk,
+    entrySpreadAtOpen: book.spread,
     targetUsd,
     targetShares: formattedQty.qty,
     targetSharesText: formattedQty.qtyText,
@@ -378,7 +387,7 @@ export function evaluateImbalanceMomentum(contract, equity, config = {}) {
     efficiencyRatio: er,
     spread: book.spread,
     score,
-    rationale: `mom(ER=${er.toFixed(2)}) px=${quoteObj.priceText} bid=${book.bestBid.toFixed(3)} ask=${book.bestAsk.toFixed(3)} h1=+${(hourlyDrift * 100).toFixed(2)}c dte=${contract.daysToEnd.toFixed(1)}d topic=${topicKey}`,
+    rationale: `mom(ER=${er.toFixed(2)},${canTakeTightBreakout ? 'tight-ask<=0.7c' : 'passive-maker'}) px=${quoteObj.priceText} bid=${book.bestBid.toFixed(3)} ask=${book.bestAsk.toFixed(3)} h1=+${(hourlyDrift * 100).toFixed(2)}c dte=${contract.daysToEnd.toFixed(1)}d topic=${topicKey}`,
   };
 }
 

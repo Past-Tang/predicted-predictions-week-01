@@ -19,23 +19,26 @@ export const UTC_PROFIT_RATCHET_TIERS = [
   { tier: 1, triggerReturn: 0.0220, lockOffset: 0.0060 },
 ];
 
+export const RISK_SCHEMA_VERSION = '4.1';
+
 export const DEFAULT_RISK_CONFIG = {
   minCashBufferFrac: 0.05,            // Deploy up to 95% of cash (and up to 125% equity when buying power permits)
   maxTotalDeployedFrac: 1.25,         // Up to 1.25x equity across diversified near-term resolutions when domain BP permits
   maxContractFrac: 0.075,             // Max 7.5% equity ($7,500) per contract
   maxTopicFrac: 0.160,                // Max 16.0% equity ($16,000) combined across at most 2 contracts per topic
   maxContractsPerTopic: 2,            // Up to 2 distinct contracts per macro topic
-  maxPillarCNotionalUsd: 6_000,       // Active ER >= 0.38 momentum max $6,000 per market
-  maxNewNotionalPerCycleUsd: 55_000,  // Deploy idle cash rapidly across diversified Dec-31/Jan-2 settlement wave
+  maxPillarCNotionalUsd: 5_000,       // Active ER >= 0.38 momentum max $5,000 per market
+  maxNewNotionalPerCycleUsd: 45_000,  // Deploy idle cash steadily via passive maker / tight <=0.7c asks
   sliceMaxNotionalUsd: 7_500,         // Up to $7,500 per market (adaptive to 422 volume_cap * 0.88)
   minOrderNotionalUsd: 500,           // Minimum meaningful order slice
   maxConcurrentEvents: 24,            // 14-24 diversified near-term contracts
-  carryMidThesisBreakDelta: -0.055,   // -5.5c real mid-probability drop for Pillar B
+  carryTrueBidDropStopDelta: -0.035,  // Only stop/liquidate Pillar B [0.84, 0.995] if live bid drops >= 3.5c below entryBidAtOpen!
+  carryMidThesisBreakDelta: -0.055,   // -5.5c real mid-probability drop fallback
   momentumMidStopDelta: -0.035,       // Tight -3.5c adverse mid-move stop for Pillar C
   dailyTrailArmReturn: 0.0220,        // Arm daily trailing profit-lock ONLY once dayPeakReturn >= +2.20%
   dailyTrailGiveback: 0.0060,         // Trail continuously at dayPeakReturn - 0.60%
-  utcDailyEntryPausePct: -0.0085,     // Pause new entries at -0.85% daily mark return
-  utcDailyHardMarkStopPct: -0.0110,   // -1.10% hard daily mark-to-market stop shield
+  utcDailyEntryPausePct: -0.0085,     // Pause new entries at -0.85% fair-drift daily return
+  utcDailyHardFairStopPct: -0.0110,   // -1.10% hard daily stop evaluated on fairDriftEquity (immune to entry ask-bid spread gap!)
   staleOrderMaxAgeMs: 4 * 60_000,     // Refresh unfilled resting limit orders after 4 minutes during Dec-31 wave
   orderRejectBackoffMs: 10 * 60_000,  // 10-minute per-symbol backoff on non-volume_cap HTTP 422 rejection
 };
@@ -46,6 +49,7 @@ export function currentUtcDay(nowMs = Date.now()) {
 
 export function loadPersistedBotState(stateFilePath) {
   const empty = {
+    riskSchemaVersion: RISK_SCHEMA_VERSION,
     seq: Math.floor(Date.now() / 1000),
     utcDay: null,
     dayOpenEquity: null,
@@ -53,6 +57,7 @@ export function loadPersistedBotState(stateFilePath) {
     dayPeakReturn: 0,
     activeRatchetTier: 0,
     lockedFloorReturn: null,
+    pausedNewEntriesForUtcDay: false,
     haltedForUtcDay: false,
     haltReason: null,
     positionsMeta: {},
@@ -64,7 +69,7 @@ export function loadPersistedBotState(stateFilePath) {
   if (!existsSync(abs)) return empty;
   try {
     const raw = JSON.parse(readFileSync(abs, 'utf8'));
-    return {
+    const loaded = {
       ...empty,
       ...raw,
       seq: Math.max(empty.seq, Number(raw?.seq ?? 0)),
@@ -72,6 +77,17 @@ export function loadPersistedBotState(stateFilePath) {
       orderBackoffUntil: raw?.orderBackoffUntil && typeof raw.orderBackoffUntil === 'object' ? raw.orderBackoffUntil : {},
       ringBuffer: raw?.ringBuffer && typeof raw.ringBuffer === 'object' ? raw.ringBuffer : {},
     };
+    // v4.1 Startup Auto-Clear: wipe artificial v4.0 bid-ask spread mark halt (`utc_daily_hard_mark_stop`)
+    if (
+      raw?.riskSchemaVersion !== RISK_SCHEMA_VERSION &&
+      String(loaded.haltReason ?? '').includes('utc_daily_hard_mark_stop')
+    ) {
+      loaded.haltedForUtcDay = false;
+      loaded.pausedNewEntriesForUtcDay = false;
+      loaded.haltReason = null;
+    }
+    loaded.riskSchemaVersion = RISK_SCHEMA_VERSION;
+    return loaded;
   } catch {
     return empty;
   }
@@ -242,12 +258,51 @@ export function computeMidValuedEquity(markAtBidEquity, positionsBySymbol, contr
  * - Emergency close ONLY on true mid-valued drawdown <= -0.60%
  * - Early green-split profit-lock ratchet (+0.22%->+0.10%, +0.45%->+0.28%, +0.80%->+0.55%) on mark-at-bid equity
  */
+/**
+ * Computes v4.1 True Adverse-Drift Equity (`fairDriftEquity`):
+ * Credits back `85%` of `Math.min(currentSpread, entrySpread)` on held long prediction contracts so
+ * predicted.gg's mark-at-bid accounting never triggers a phantom drawdown on zero price movement,
+ * while faithfully reflecting 100% of any genuine downward bid/mid movement.
+ */
+export function computeFairDriftEquity(markAtBidEquity, positionsBySymbol, contractsBySymbol, positionsMeta = {}) {
+  let spreadAdjustment = 0;
+  for (const [symbol, pos] of positionsBySymbol.entries()) {
+    if (!(pos.qty > 0) || isProtectedBindOrder(pos)) continue;
+    const contract = contractsBySymbol.get(symbol);
+    const meta = positionsMeta?.[symbol] ?? {};
+    const hasMetaSpread =
+      (Number.isFinite(meta.entryAskAtOpen) && Number.isFinite(meta.entryBidAtOpen) && meta.entryAskAtOpen >= meta.entryBidAtOpen) ||
+      (Number.isFinite(meta.entrySpreadAtOpen) && meta.entrySpreadAtOpen >= 0);
+
+    const entrySpread =
+      Number.isFinite(meta.entryAskAtOpen) && Number.isFinite(meta.entryBidAtOpen) && meta.entryAskAtOpen >= meta.entryBidAtOpen
+        ? meta.entryAskAtOpen - meta.entryBidAtOpen
+        : Number.isFinite(meta.entrySpreadAtOpen) && meta.entrySpreadAtOpen >= 0
+          ? meta.entrySpreadAtOpen
+          : contract?.book
+            ? Math.max(0, contract.book.bestAsk - contract.book.bestBid)
+            : pos.avgCost > 0 && pos.markPrice > 0 && pos.avgCost > pos.markPrice && pos.avgCost - pos.markPrice <= 0.025
+              ? Math.min(0.012, pos.avgCost - pos.markPrice)
+              : 0;
+
+    const currentSpread = contract?.book
+      ? Math.max(0, contract.book.bestAsk - contract.book.bestBid)
+      : hasMetaSpread
+        ? entrySpread
+        : entrySpread;
+
+    const effectiveSpread = Math.min(currentSpread, entrySpread);
+    spreadAdjustment += pos.qty * Math.max(0, effectiveSpread) * 0.85;
+  }
+  return markAtBidEquity + spreadAdjustment;
+}
+
 export function evaluateUtcDailySplitGuard(
   botState,
   markAtBidEquity,
   nowMs = Date.now(),
   config = DEFAULT_RISK_CONFIG,
-  midValuedEquity = markAtBidEquity,
+  fairDriftEquity = markAtBidEquity,
 ) {
   const todayUtc = currentUtcDay(nowMs);
   if (botState.utcDay !== todayUtc || !(botState.dayOpenEquity > 0)) {
@@ -261,9 +316,26 @@ export function evaluateUtcDailySplitGuard(
     botState.haltedForUtcDay = false;
     botState.haltReason = null;
   }
+  botState.riskSchemaVersion = RISK_SCHEMA_VERSION;
 
   const dayReturn = (markAtBidEquity - botState.dayOpenEquity) / botState.dayOpenEquity;
-  const dayMidReturn = (midValuedEquity - botState.dayOpenEquity) / botState.dayOpenEquity;
+  const dayFairReturn = (fairDriftEquity - botState.dayOpenEquity) / botState.dayOpenEquity;
+
+  const entryPausePct = config.utcDailyEntryPausePct ?? DEFAULT_RISK_CONFIG.utcDailyEntryPausePct;
+  const hardFairStopPct =
+    config.utcDailyHardFairStopPct ??
+    config.utcDailyHardMarkStopPct ??
+    DEFAULT_RISK_CONFIG.utcDailyHardFairStopPct;
+
+  // Auto-clear legacy artificial v4.0 mark-at-bid stop (`utc_daily_hard_mark_stop`) when fairDriftEquity is healthy!
+  if (
+    String(botState.haltReason ?? '').includes('utc_daily_hard_mark_stop') &&
+    dayFairReturn > hardFairStopPct
+  ) {
+    botState.haltedForUtcDay = false;
+    botState.pausedNewEntriesForUtcDay = false;
+    botState.haltReason = null;
+  }
 
   if (markAtBidEquity > (botState.dayPeakEquity ?? markAtBidEquity)) {
     botState.dayPeakEquity = markAtBidEquity;
@@ -275,7 +347,6 @@ export function evaluateUtcDailySplitGuard(
   const trailArm = config.dailyTrailArmReturn ?? DEFAULT_RISK_CONFIG.dailyTrailArmReturn;
   const trailGiveback = config.dailyTrailGiveback ?? DEFAULT_RISK_CONFIG.dailyTrailGiveback;
 
-  // Auto-clear any legacy v3 micro-profit lock (< +2.20% peak) or -0.28% micro-pause upon v4.0 hot-swap
   if ((botState.dayPeakReturn ?? 0) < trailArm) {
     botState.activeRatchetTier = 0;
     botState.lockedFloorReturn = null;
@@ -293,17 +364,14 @@ export function evaluateUtcDailySplitGuard(
     botState.lockedFloorReturn = Math.max(botState.lockedFloorReturn ?? -Infinity, candidateFloor);
   }
 
-  const entryPausePct = config.utcDailyEntryPausePct ?? DEFAULT_RISK_CONFIG.utcDailyEntryPausePct;
-  const hardMarkStopPct = config.utcDailyHardMarkStopPct ?? DEFAULT_RISK_CONFIG.utcDailyHardMarkStopPct;
-
   let liquidateDirectional = false;
   let profitHarvestMode = false;
 
   if (!botState.haltedForUtcDay) {
-    if (dayReturn <= hardMarkStopPct) {
+    if (dayFairReturn <= hardFairStopPct) {
       botState.haltedForUtcDay = true;
       botState.pausedNewEntriesForUtcDay = true;
-      botState.haltReason = `utc_daily_hard_mark_stop(markRet=${(dayReturn * 100).toFixed(2)}%<=${(hardMarkStopPct * 100).toFixed(2)}%)`;
+      botState.haltReason = `utc_daily_hard_fair_drift_stop(fairRet=${(dayFairReturn * 100).toFixed(2)}%<=${(hardFairStopPct * 100).toFixed(2)}%)`;
       liquidateDirectional = true;
     } else if (botState.lockedFloorReturn !== null && dayReturn <= botState.lockedFloorReturn) {
       botState.haltedForUtcDay = true;
@@ -314,11 +382,11 @@ export function evaluateUtcDailySplitGuard(
     }
   }
 
-  const entryPausedNow = botState.haltedForUtcDay || botState.pausedNewEntriesForUtcDay || dayReturn <= entryPausePct;
-  if (dayReturn <= entryPausePct && !botState.haltedForUtcDay) {
+  const entryPausedNow = botState.haltedForUtcDay || botState.pausedNewEntriesForUtcDay || dayFairReturn <= entryPausePct;
+  if (dayFairReturn <= entryPausePct && !botState.haltedForUtcDay) {
     botState.pausedNewEntriesForUtcDay = true;
     if (!botState.haltReason) {
-      botState.haltReason = `utc_entry_pause_only(markRet=${(dayReturn * 100).toFixed(2)}%<=${(entryPausePct * 100).toFixed(2)}%,holding_solvent_carry)`;
+      botState.haltReason = `utc_entry_pause_only(fairRet=${(dayFairReturn * 100).toFixed(2)}%<=${(entryPausePct * 100).toFixed(2)}%,holding_solvent_carry)`;
     }
   }
 
@@ -326,7 +394,8 @@ export function evaluateUtcDailySplitGuard(
     utcDay: todayUtc,
     dayOpenEquity: botState.dayOpenEquity,
     dayReturn,
-    dayMidReturn,
+    dayMidReturn: dayFairReturn,
+    dayFairReturn,
     dayPeakReturn: botState.dayPeakReturn,
     activeRatchetTier: botState.activeRatchetTier,
     lockedFloorReturn: botState.lockedFloorReturn,
@@ -346,11 +415,11 @@ export function evaluateProtectiveStops({
   contractsBySymbol,
   botState,
   liquidateDirectional = false,
+  profitHarvestMode = false,
   haltReason = null,
   config = DEFAULT_RISK_CONFIG,
 }) {
   const stopExits = [];
-  const stopThreshold = config.positionStopLossPct ?? DEFAULT_RISK_CONFIG.positionStopLossPct;
 
   // Identify paired YES+NO complement arbitrage holdings on the same underlying binary marketKey
   const byMarketKey = new Map();
@@ -377,6 +446,8 @@ export function evaluateProtectiveStops({
     }
   }
 
+  const carryBidDropStop = config.carryTrueBidDropStopDelta ?? DEFAULT_RISK_CONFIG.carryTrueBidDropStopDelta;
+
   for (const [symbol, pos] of positionsBySymbol.entries()) {
     if (!(pos.qty > 0) || isProtectedBindOrder(pos)) continue;
     if (lockedArbSymbols.has(symbol)) continue;
@@ -385,14 +456,35 @@ export function evaluateProtectiveStops({
     const qtyInc = contract?.qtyIncrement ?? 0.01;
     const minQty = contract?.minQty ?? 5;
     const formattedQty = formatOrderQty(pos.qty, qtyInc, minQty);
-    // Skip residual dust < (instrument.min_qty || 0.01) so predicted.gg never returns HTTP 422 qty_increment
     if (!formattedQty) continue;
 
     const bestBid = contract?.book?.bestBid ?? pos.markPrice;
     const midPrice = contract?.book?.mid ?? bestBid;
+    const currentSpread = contract?.book ? Math.max(0, contract.book.bestAsk - contract.book.bestBid) : 0;
     const limitExit = bestBid > 0 ? formatTickLimitPrice(bestBid, contract?.priceIncrement ?? 0.001, 'floor') : null;
 
+    const meta = botState.positionsMeta?.[symbol] ?? {};
+    const costRef = Number(meta.entryPrice || pos.avgCost || 0);
+    const pillar = meta.pillar || (costRef >= 0.84 ? 'B_CONVERGENCE_CARRY' : 'C_IMBALANCE_MOMENTUM');
+    const entryBidAtOpen =
+      Number.isFinite(meta.entryBidAtOpen) && meta.entryBidAtOpen > 0
+        ? Number(meta.entryBidAtOpen)
+        : costRef > 0
+          ? Math.max(0.01, costRef - Math.max(0.001, currentSpread * 0.5))
+          : 0;
+    const bidDeltaFromEntryBid = bestBid > 0 && entryBidAtOpen > 0 ? bestBid - entryBidAtOpen : 0;
+
     if (liquidateDirectional) {
+      // v4.1 Shield: NEVER panic-liquidate a solvent Pillar-B [0.84, 0.995] convergence contract on an adverse stop
+      // unless profitHarvestMode (+2.2%+ locked gain) OR its live bid genuinely dropped >= 3.5c below entryBidAtOpen!
+      const isSolventHighCertCarry =
+        pillar === 'B_CONVERGENCE_CARRY' &&
+        bestBid >= 0.84 &&
+        bestBid <= 0.995 &&
+        bidDeltaFromEntryBid > carryBidDropStop;
+      if (!profitHarvestMode && isSolventHighCertCarry) {
+        continue;
+      }
       stopExits.push({
         symbol,
         qty: formattedQty.qty,
@@ -404,24 +496,18 @@ export function evaluateProtectiveStops({
       continue;
     }
 
-    const meta = botState.positionsMeta?.[symbol] ?? {};
-    const costRef = Number(meta.entryPrice || pos.avgCost || 0);
     if (!(midPrice > 0) || !(costRef > 0)) continue;
-
-    const pillar = meta.pillar || (costRef >= 0.88 ? 'B_CONVERGENCE_CARRY' : 'C_IMBALANCE_MOMENTUM');
     const midDelta = midPrice - costRef;
 
-    // NEVER market-dump Pillar B on bid-ask mark gap; exit ONLY on true mid-price thesis break (-4.5c)
     if (pillar === 'B_CONVERGENCE_CARRY') {
-      const carryBreak = config.carryMidThesisBreakDelta ?? DEFAULT_RISK_CONFIG.carryMidThesisBreakDelta;
-      if (midDelta <= carryBreak) {
+      if (bestBid > 0 && entryBidAtOpen > 0 && bidDeltaFromEntryBid <= carryBidDropStop) {
         stopExits.push({
           symbol,
           qty: formattedQty.qty,
           qtyText: formattedQty.qtyText,
           orderType: limitExit ? 'limit' : 'market',
           limitPriceText: limitExit?.priceText,
-          reason: `pillar_b_mid_thesis_stop(midDelta=${(midDelta * 100).toFixed(2)}c<=${(carryBreak * 100).toFixed(1)}c)`,
+          reason: `pillar_b_true_bid_drift_stop(bidDrop=${(bidDeltaFromEntryBid * 100).toFixed(2)}c<=${(carryBidDropStop * 100).toFixed(1)}c)`,
         });
       }
     } else {
@@ -649,6 +735,9 @@ export function allocateRiskBudgetedEntries({
       qty: fmtShares.qtyText,
       estimatedUsd: finalEstUsd,
       entryPriceRef: unitLimitPrice,
+      entryBidAtOpen: sig.entryBidAtOpen ?? contract.book.bestBid,
+      entryAskAtOpen: sig.entryAskAtOpen ?? contract.book.bestAsk,
+      entrySpreadAtOpen: sig.entrySpreadAtOpen ?? contract.book.spread,
       rationale: sig.rationale,
     });
     deployableCash -= finalEstUsd;

@@ -9,6 +9,7 @@ import { computeBindNonce, validateBindDocument } from '../src/bind.mjs';
 import { extractVolumeCapMaxQty } from '../src/bot.mjs';
 import {
   computeInsideSpreadMakerBuy,
+  computePassiveMakerGtcBuy,
   contractSymbol,
   extractTopicEntityKey,
   formatOrderQty,
@@ -23,6 +24,7 @@ import {
   allocateRiskBudgetedEntries,
   assertPredictionOrderSafe,
   assertSafeToCancelRaceOrder,
+  computeFairDriftEquity,
   computeMidValuedEquity,
   evaluateProtectiveStops,
   evaluateUtcDailySplitGuard,
@@ -227,6 +229,72 @@ test('Pillar B <=72h [0.82, 0.992] High-Yield Convergence, ER >= 0.38 Pillar C, 
   assert.equal(q1.priceText, '0.963');
   assert.equal(formatTickLimitPrice(0.989, 0.001, 'nearest').priceText, '0.989');
 
+  // v4.1 Passive Maker GTC buy rule: wide spread (0.900 / 0.922, 2.2c) quotes at bid + 0.001 (0.901) -> <= 0.1c bid-mark shock!
+  const wideMaker = computePassiveMakerGtcBuy(0.900, 0.922, 0.001);
+  assert.equal(wideMaker.priceText, '0.901');
+  const centTickMaker = computePassiveMakerGtcBuy(0.88, 0.90, 0.01);
+  assert.equal(centTickMaker.priceText, '0.88');
+
+  // Wide spread (0.880 / 0.898 = 1.8c > 0.7c) MUST NOT cross ask; posts PASSIVE_MAKER_LIMIT at 0.881
+  const wideImminentCarry = makeSyntheticContract({
+    symbol: 'WIDE_DEC31_NO.POLYMARKET',
+    side: 'NO',
+    marketKey: 'WIDE_DEC31.POLYMARKET',
+    eventId: 'evt_wide_dec31',
+    bid: 0.880,
+    ask: 0.898,
+    bidSize: 9000,
+    askSize: 9000,
+    daysToEnd: 1.2,
+    shortDrift: 0.005,
+    hourlyDrift: 0.020,
+  });
+  wideImminentCarry.resolvesInWindow = true;
+  const wideSig = evaluateConvergenceCarry(wideImminentCarry, 100_000);
+  assert.ok(wideSig);
+  assert.equal(wideSig.executionStyle, 'PASSIVE_MAKER_LIMIT');
+  assert.equal(wideSig.limitPriceText, '0.881');
+
+  // Tight spread (<= 0.7c) WITH net yield >= +1.6% (0.953 / 0.958, spread=0.5c, yield=+4.38%) crosses ask cleanly
+  const tightHighYieldCarry = makeSyntheticContract({
+    symbol: 'TIGHT_HIGH_YIELD_DEC31_NO.POLYMARKET',
+    side: 'NO',
+    marketKey: 'TIGHT_HY_DEC31.POLYMARKET',
+    eventId: 'evt_tight_hy',
+    bid: 0.953,
+    ask: 0.958,
+    bidSize: 9000,
+    askSize: 9000,
+    daysToEnd: 1.2,
+    shortDrift: 0.002,
+    hourlyDrift: 0.005,
+  });
+  tightHighYieldCarry.resolvesInWindow = true;
+  const tightHySig = evaluateConvergenceCarry(tightHighYieldCarry, 100_000);
+  assert.ok(tightHySig);
+  assert.equal(tightHySig.executionStyle, 'CROSS_TIGHT_HIGH_YIELD_ASK');
+  assert.equal(tightHySig.limitPriceText, '0.958');
+
+  // Tight spread (0.988 / 0.990 = 0.2c) with net yield +1.01% (< +1.6%) uses PASSIVE_MAKER_LIMIT instead of crossing ask!
+  const tightLowYieldCarry = makeSyntheticContract({
+    symbol: 'TIGHT_LOW_YIELD_DEC31_NO.POLYMARKET',
+    side: 'NO',
+    marketKey: 'TIGHT_LY_DEC31.POLYMARKET',
+    eventId: 'evt_tight_ly',
+    bid: 0.988,
+    ask: 0.990,
+    bidSize: 9000,
+    askSize: 9000,
+    daysToEnd: 1.2,
+    shortDrift: 0.001,
+    hourlyDrift: 0.002,
+  });
+  tightLowYieldCarry.resolvesInWindow = true;
+  const tightLySig = evaluateConvergenceCarry(tightLowYieldCarry, 100_000);
+  assert.ok(tightLySig);
+  assert.equal(tightLySig.executionStyle, 'PASSIVE_MAKER_LIMIT');
+  assert.equal(tightLySig.limitPriceText, '0.988');
+
   const imminentCarry = makeSyntheticContract({
     symbol: 'WILL_BITCOIN_DIP_TO_47PT5K_IN_DECEMBER_2026_NO.POLYMARKET',
     side: 'NO',
@@ -389,12 +457,86 @@ test('MPPM(gamma=10) v4.0 Full-Capital Guard: 85-95% deployment, <=$7.5k/mkt, +2
     assert.equal(clearedG.allowNewEntries, true);
     assert.equal(clearedG.lockedFloorReturn, null);
 
-    // -1.10% hard daily mark-to-market stop shield check
+    // v4.1 True Adverse-Drift Risk Shield:
+    // Deploying $70,000 across 2.0c spreads lowers markAtBidEquity to $98,600 (-1.40%),
+    // yet fairDriftEquity adds back 85% of min(currentSpread, entrySpread) -> $99,790 (-0.21% > -1.10%): ZERO panic-sell!
+    const spreadShockContract = makeSyntheticContract({
+      symbol: 'CARRY_WIDE_YES.POLYMARKET',
+      side: 'YES',
+      bid: 0.900,
+      ask: 0.920,
+      daysToEnd: 1.2,
+    });
+    const shockPositions = new Map([
+      ['CARRY_WIDE_YES.POLYMARKET', { symbol: 'CARRY_WIDE_YES.POLYMARKET', asset_class: 'prediction', qty: 76086.95, qtyText: '76086.95', avgCost: 0.920, markPrice: 0.900 }],
+    ]);
+    const shockMeta = {
+      'CARRY_WIDE_YES.POLYMARKET': {
+        pillar: 'B_CONVERGENCE_CARRY',
+        entryPrice: 0.920,
+        entryBidAtOpen: 0.900,
+        entryAskAtOpen: 0.920,
+        entrySpreadAtOpen: 0.020,
+      },
+    };
+    const fairEqNoDrift = computeFairDriftEquity(
+      98_600,
+      shockPositions,
+      new Map([['CARRY_WIDE_YES.POLYMARKET', spreadShockContract]]),
+      shockMeta,
+    );
+    assert.ok(fairEqNoDrift > 99_850, `Expected fairDriftEquity > $99,850 on zero price drift, got ${fairEqNoDrift}`);
+
+    // Legacy v4.0 utc_daily_hard_mark_stop auto-clears on v4.1 startup when fairDriftEquity > -1.10%!
+    const v40HaltedState = {
+      ...loadPersistedBotState(''),
+      riskSchemaVersion: '4.0',
+      utcDay: '2026-12-31',
+      dayOpenEquity: 100_000,
+      dayPeakEquity: 100_044,
+      dayPeakReturn: 0.00044,
+      haltedForUtcDay: true,
+      pausedNewEntriesForUtcDay: true,
+      haltReason: 'utc_daily_hard_mark_stop(markRet=-1.68%<=-1.10%)',
+      positionsMeta: shockMeta,
+    };
+    const resumedG = evaluateUtcDailySplitGuard(v40HaltedState, 98_600, nowMs, undefined, fairEqNoDrift);
+    assert.equal(resumedG.allowNewEntries, true);
+    assert.equal(resumedG.liquidateDirectional, false);
+
+    // Even when a genuine fair-drift daily stop triggers, solvent Pillar-B [0.84, 0.995] contracts (bid drop < 3.5c) are NEVER panic-dumped!
     const stopState = loadPersistedBotState('');
     evaluateUtcDailySplitGuard(stopState, 100_000, Date.parse('2027-01-01T00:05:00Z'));
-    const hardStopG = evaluateUtcDailySplitGuard(stopState, 98_850, Date.parse('2027-01-01T03:00:00Z'));
+    const hardStopG = evaluateUtcDailySplitGuard(stopState, 98_500, Date.parse('2027-01-01T03:00:00Z'), undefined, 98_800);
     assert.equal(hardStopG.allowNewEntries, false);
     assert.equal(hardStopG.liquidateDirectional, true);
+
+    const protectedPillarBStops = evaluateProtectiveStops({
+      positionsBySymbol: shockPositions,
+      contractsBySymbol: new Map([['CARRY_WIDE_YES.POLYMARKET', spreadShockContract]]),
+      botState: { positionsMeta: shockMeta },
+      liquidateDirectional: true,
+      profitHarvestMode: false,
+      haltReason: hardStopG.haltReason,
+    });
+    assert.equal(protectedPillarBStops.length, 0, 'Solvent Pillar B [0.84, 0.995] with 0c bid drop must NOT be panic-liquidated');
+
+    // Once live bid genuinely drops >= 3.5c below entryBidAtOpen (0.900 -> 0.862 = -3.8c), Pillar B protective stop exits cleanly
+    const brokenBidContract = makeSyntheticContract({
+      symbol: 'CARRY_WIDE_YES.POLYMARKET',
+      side: 'YES',
+      bid: 0.862,
+      ask: 0.875,
+      daysToEnd: 1.2,
+    });
+    const genuineBreakStops = evaluateProtectiveStops({
+      positionsBySymbol: shockPositions,
+      contractsBySymbol: new Map([['CARRY_WIDE_YES.POLYMARKET', brokenBidContract]]),
+      botState: { positionsMeta: shockMeta },
+      liquidateDirectional: false,
+    });
+    assert.equal(genuineBreakStops.length, 1);
+    assert.match(genuineBreakStops[0].reason, /true_bid_drift_stop/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

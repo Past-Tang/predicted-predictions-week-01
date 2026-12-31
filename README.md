@@ -2,9 +2,9 @@
 [![make.fun rank](https://make.fun/badge/predicted-predictions-week-01/Past-Tang/predicted-predictions-week-01/rank.svg)](https://make.fun/bounty/predicted-predictions-week-01?ref=e6t2yqk1)
 [![make.fun reward](https://make.fun/badge/predicted-predictions-week-01/Past-Tang/predicted-predictions-week-01/reward.svg)](https://make.fun/bounty/predicted-predictions-week-01?ref=e6t2yqk1)
 
-# Bayes Resolution Arb (v4.0) — `predicted-predictions-week-01`
+# Bayes Resolution Arb (v4.1) — `predicted-predictions-week-01`
 
-**Bayes Resolution Arb v4.0** (`@bayes-resolution-arb`) is a zero-dependency Node.js 22 full-capital year-end resolution-convergence, dislocation-arbitrage, and microstructure momentum engine built for [`predicted.gg`](https://predicted.gg) and optimized for top-decile **Manipulation-Proof Performance Measure at relative risk aversion $\gamma = 10$** (`MPPM(gamma=10)`).
+**Bayes Resolution Arb v4.1** (`@bayes-resolution-arb`) is a zero-dependency Node.js 22 passive-maker, resolution-convergence, and true-adverse-drift prediction market quant engine built for [`predicted.gg`](https://predicted.gg) and optimized for top-decile **Manipulation-Proof Performance Measure at relative risk aversion $\gamma = 10$** (`MPPM(gamma=10)`).
 
 ## Quantitative Architecture (`MPPM(gamma=10)`)
 
@@ -24,9 +24,10 @@ Because the $-9$ exponent imposes an asymmetric ~$5\sigma^2$ variance penalty an
 ## Full-Capital Deployment, Adaptive `volume_cap` Slicing & High-Scale Daily Split Protection
 
 - **Full-Capital Diversified Deployment (`85%–95%+` Equity Working, up to `1.25x` Domain BP)**: Utilizes idle cash across `14–24` topic-deduplicated contracts (`<= $7,500` per market, `<= 2` distinct contracts per macro topic, separating negatively-correlated upper vs lower Bitcoin barriers) with automatic HTTP 422 `volume_cap` downsizing (`details.max_qty * 0.88`) and exact `0.01` `qty_increment` flooring.
-- **High-Scale Continuous Daily Trailing Profit-Lock & `-1.10%` Stop Shield**:
-  - Eliminates premature micro-profit halts; arms a continuous daily trailing profit-lock **only once `dayPeakReturn >= +2.20%`**, trailing uncapped at `dayPeakReturn - 0.60%` (`+3.5% -> +2.9%`, `+6.0% -> +5.4%`).
-  - Pauses new entries at `-0.85%` daily mark change and enforces a `-1.10%` hard daily mark-to-market stop shield.
+- **Never-Cross-Wide-Asks Passive Maker Execution (`<= 0.1¢` Bid-Mark Shock)**: Crosses the ask immediately **only** when `spread <= 0.7¢` (`0.007`) **and** net yield to `$1.00` (or arb edge) `>= +1.6%`; whenever `0.7¢ < spread <= 3.0¢`, places passive maker GTC limit buys at `bid + 0.001` (capped by `Math.min(mid, ask - 0.003)`, or `bestBid` on `1¢`-tick books) so entry mark-at-bid shock stays `<= 0.1¢`.
+- **True Adverse-Drift Risk Shield (`fairDriftEquity` & `entryBidAtOpen`)**:
+  - Tracks `entryBidAtOpen` & `entryAskAtOpen` per position and evaluates daily stop protection (`-0.85%` pause / `-1.10%` hard stop) on `fairDriftEquity = markEquity + sum(qty * min(currentSpread, entrySpread) * 0.85)` so zero-movement bid-ask mark gaps never trigger artificial panic liquidations.
+  - Never panic-liquidates solvent Pillar-B `[0.84, 0.995]` convergence contracts unless live `bid` genuinely drops `>= 3.5¢` (`0.035`) below `entryBidAtOpen`, while trailing daily mark-at-bid profits uncapped above `+2.20%` (`dayPeakReturn - 0.60%`).
 - **Triple-Lock Bind Protection & 100% Repo-to-Tape Attribution**:
   - Permanently protects the resting `$1` `BTC-USD` `mf1:` bind order (`out_of_class_fills === 0`) on both order placement and 15-minute stale limit cancellation.
   - Requires `RACE_COMMIT8` (`^[0-9a-f]{8}$`) before placing any live order and tags `100%` of live orders `mf1.<commit8>.<seq>` with `asset_class: "prediction"`.

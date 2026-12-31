@@ -161,6 +161,39 @@ export function computeInsideSpreadMakerBuy(bestBid, bestAsk, priceIncrement = 0
 }
 
 /**
+ * Computes v4.1 passive maker GTC buy limit price for 0.007 < spread <= 0.030 (or low-yield tight books):
+ * Places passive maker bid at `bid + 0.001` (capped by `Math.min(mid, ask - 0.003)` when room permits,
+ * and resting strictly at `bestBid` on 1-tick 0.01-increment books) so entry bid-mark shock is <= 0.1c!
+ */
+export function computePassiveMakerGtcBuy(bestBid, bestAsk, priceIncrement = 0.001) {
+  const inc = Number(priceIncrement) > 0 ? Number(priceIncrement) : 0.001;
+  const spread = bestAsk - bestBid;
+  if (!(spread > 0)) {
+    return formatTickLimitPrice(bestBid, inc, 'floor');
+  }
+  // On 0.01-increment books, stepping up 1 full cent (0.01) creates a 1.0c bid-mark shock;
+  // rest on bestBid unless spread >= 0.025 where bid + 0.01 remains <= mid and <= ask - 0.015
+  if (inc >= 0.01 - 1e-9) {
+    if (spread >= 0.025) {
+      const mid = (bestBid + bestAsk) / 2;
+      const candidate = Math.min(bestBid + inc, mid, bestAsk - inc);
+      return formatTickLimitPrice(Math.max(bestBid, candidate), inc, 'floor');
+    }
+    return formatTickLimitPrice(bestBid, inc, 'floor');
+  }
+
+  // On 0.001-increment books, quote at bid + 0.001 (or bestBid if 1-tick 0.001 wide), capped by min(mid, ask - 0.003) when spread >= 0.005
+  const maxMaker = bestAsk - inc;
+  if (maxMaker <= bestBid + 1e-9) {
+    return formatTickLimitPrice(bestBid, inc, 'floor');
+  }
+  const mid = (bestBid + bestAsk) / 2;
+  const askBufferCap = spread >= 0.005 ? bestAsk - 0.003 : maxMaker;
+  const candidate = Math.max(bestBid, Math.min(bestBid + 0.001, mid, askBufferCap, maxMaker));
+  return formatTickLimitPrice(candidate, inc, 'floor');
+}
+
+/**
  * Extracts the underlying market key and side ("YES" or "NO") from a predicted.gg prediction symbol.
  */
 export function splitPredictionSymbol(symbol) {

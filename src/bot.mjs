@@ -15,6 +15,7 @@ import {
   allocateRiskBudgetedEntries,
   assertPredictionOrderSafe,
   assertSafeToCancelRaceOrder,
+  computeFairDriftEquity,
   computeMidValuedEquity,
   evaluateProtectiveStops,
   evaluateUtcDailySplitGuard,
@@ -128,9 +129,15 @@ export async function runCycle(runtime) {
     maxGammaPages: 20,
   });
 
-  // 2) Compute true mid-valued equity & evaluate two-stage UTC calendar-day split guard
+  // 2) Compute fairDriftEquity (neutralizing entry ask-bid spread mark shock) & evaluate UTC daily split guard
   const midEquity = computeMidValuedEquity(equity, positionsBySymbol, universe.contractsBySymbol);
-  const splitGuard = evaluateUtcDailySplitGuard(botState, equity, Date.now(), riskConfig, midEquity);
+  const fairDriftEquity = computeFairDriftEquity(
+    equity,
+    positionsBySymbol,
+    universe.contractsBySymbol,
+    botState.positionsMeta,
+  );
+  const splitGuard = evaluateUtcDailySplitGuard(botState, equity, Date.now(), riskConfig, fairDriftEquity);
 
   // 3) Cancel/refresh stale (>=15m or drifted >=0.4c behind bid after 3m) unfilled race limit orders (triple-locked against mf1: bind order)
   const staleOrders = selectStaleRaceOrdersToCancel(
@@ -175,6 +182,7 @@ export async function runCycle(runtime) {
     contractsBySymbol: universe.contractsBySymbol,
     botState,
     liquidateDirectional: splitGuard.liquidateDirectional,
+    profitHarvestMode: splitGuard.profitHarvestMode,
     haltReason: splitGuard.haltReason,
     config: riskConfig,
   }).filter((e) => !symbolsWithOpenSell.has(e.symbol));
@@ -225,8 +233,8 @@ export async function runCycle(runtime) {
   });
 
   console.log(
-    `[${nowIso}] mode=${dryRun ? 'DRY-RUN' : 'LIVE'} markEq=$${equity.toFixed(2)} midEq=$${midEquity.toFixed(2)} cash=$${cash.toFixed(2)} ` +
-      `utcDay=${splitGuard.utcDay} markRet=${(splitGuard.dayReturn * 100).toFixed(2)}% midRet=${(splitGuard.dayMidReturn * 100).toFixed(2)}% ` +
+    `[${nowIso}] mode=${dryRun ? 'DRY-RUN' : 'LIVE'} markEq=$${equity.toFixed(2)} fairEq=$${fairDriftEquity.toFixed(2)} midEq=$${midEquity.toFixed(2)} cash=$${cash.toFixed(2)} ` +
+      `utcDay=${splitGuard.utcDay} markRet=${(splitGuard.dayReturn * 100).toFixed(2)}% fairRet=${(splitGuard.dayFairReturn * 100).toFixed(2)}% ` +
       `tier=${splitGuard.activeRatchetTier} bindProtected=${bindOrdersCount} openBuys=${remainingOpenBuys.length} ` +
       `universe=${universe.stats.eligibleTightSpread}/${universe.stats.totalOpenInstruments} pairs=${universe.stats.pairedBinaryMarkets} ` +
       `signals(A=${counts.pillarA},B=${counts.pillarB},C=${counts.pillarC}) exits=${allExits.length} entries=${allocation.approvedOrders.length}`,
@@ -346,7 +354,10 @@ export async function runCycle(runtime) {
         pillar: entry.pillar,
         executionStyle: entry.executionStyle,
         entryPrice: entry.entryPriceRef,
-        peakBid: entry.entryPriceRef,
+        entryBidAtOpen: entry.entryBidAtOpen ?? entry.entryPriceRef,
+        entryAskAtOpen: entry.entryAskAtOpen ?? entry.entryPriceRef,
+        entrySpreadAtOpen: entry.entrySpreadAtOpen ?? 0,
+        peakBid: entry.entryBidAtOpen ?? entry.entryPriceRef,
         openedAt: nowIso,
       };
       console.log(
@@ -374,7 +385,10 @@ export async function runCycle(runtime) {
               pillar: entry.pillar,
               executionStyle: entry.executionStyle,
               entryPrice: entry.entryPriceRef,
-              peakBid: entry.entryPriceRef,
+              entryBidAtOpen: entry.entryBidAtOpen ?? entry.entryPriceRef,
+              entryAskAtOpen: entry.entryAskAtOpen ?? entry.entryPriceRef,
+              entrySpreadAtOpen: entry.entrySpreadAtOpen ?? 0,
+              peakBid: entry.entryBidAtOpen ?? entry.entryPriceRef,
               openedAt: nowIso,
             };
             console.log(
@@ -434,7 +448,7 @@ async function main() {
   };
 
   console.log(
-    `Bayes Resolution Arb v4.0 initialized (mode=${flags.dryRun ? 'DRY-RUN (0 orders sent)' : `LIVE commit8=${commit8}`}, poll=${pollSec}s)`,
+    `Bayes Resolution Arb v4.1 initialized (mode=${flags.dryRun ? 'DRY-RUN (0 orders sent)' : `LIVE commit8=${commit8}`}, poll=${pollSec}s)`,
   );
 
   while (true) {
