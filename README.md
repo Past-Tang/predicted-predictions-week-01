@@ -2,9 +2,9 @@
 [![make.fun rank](https://make.fun/badge/predicted-predictions-week-01/Past-Tang/predicted-predictions-week-01/rank.svg)](https://make.fun/bounty/predicted-predictions-week-01?ref=e6t2yqk1)
 [![make.fun reward](https://make.fun/badge/predicted-predictions-week-01/Past-Tang/predicted-predictions-week-01/reward.svg)](https://make.fun/bounty/predicted-predictions-week-01?ref=e6t2yqk1)
 
-# Bayes Resolution Arb (v4.1) — `predicted-predictions-week-01`
+# Bayes Resolution Arb (v4.2) — `predicted-predictions-week-01`
 
-**Bayes Resolution Arb v4.1** (`@bayes-resolution-arb`) is a zero-dependency Node.js 22 passive-maker, resolution-convergence, and true-adverse-drift prediction market quant engine built for [`predicted.gg`](https://predicted.gg) and optimized for top-decile **Manipulation-Proof Performance Measure at relative risk aversion $\gamma = 10$** (`MPPM(gamma=10)`).
+**Bayes Resolution Arb v4.2** (`@bayes-resolution-arb`) is a zero-dependency Node.js 22 near-term resolution-convergence, L2 depth-guarded passive-maker, and dislocation-arbitrage prediction market quant engine built for [`predicted.gg`](https://predicted.gg) and optimized for top-decile **Manipulation-Proof Performance Measure at relative risk aversion $\gamma = 10$** (`MPPM(gamma=10)`).
 
 ## Quantitative Architecture (`MPPM(gamma=10)`)
 
@@ -14,12 +14,13 @@ $$\text{MPPM}(10) = \frac{365}{1 - 10}\ln\!\left(\frac{1}{T}\sum_{t=1}^{T}\left(
 
 Because the $-9$ exponent imposes an asymmetric ~$5\sigma^2$ variance penalty and severely punishes negative daily splits, **Bayes Event Arb** avoids high-variance 50/50 coin-flip bets and runs a three-pillar low-variance Bayesian alpha engine strictly within `asset_class: "prediction"`:
 
-1. **Pillar A — Binary Complement & Multi-Outcome Sum Dislocation Arbitrage (`YES + NO < $0.992`)**:
-   - Pairs `<MARKET>_YES.POLYMARKET` and `<MARKET>_NO.POLYMARKET` contracts sharing the same binary event alongside mutually-exclusive `neg_risk_group_id` baskets (`sum(ask) < 0.988`) to lock riskless `$1.00` settlement payouts, harvesting early whenever `bid(YES) + bid(NO) >= 1.004`.
-2. **Pillar B (Primary) — Imminent `Dec 31 / Jan 1 / Jan 2` High-Certainty Convergence (`[0.82, 0.992]`, `<= 72h` Priority)**:
-   - Deploys across imminent year-end `Dec 31`, `Jan 1`, and `Jan 2` milestones (`spread <= 2.5¢`, strong CLOB bid depth, zero adverse momentum) paying `+0.8%` to `+21.0%` raw cash yield upon `$1.00` settlement inside the race window, supplemented by liquid near-term (`<= 45d`, `spread <= 1.0¢`) `[0.88, 0.986]` convergence carry.
-3. **Pillar C — Active Microstructure Trend (`ER >= 0.38` on `[0.55, 0.88]`) & `>= 0.994` Profit Recycling**:
-   - Immediately recycles settled/converged `>= 0.994` holdings (and profitable rotated long-dated positions) back into fresh `Dec 31 / Jan 1 / Jan 2` high-velocity opportunities, and captures Kaufman Efficiency Ratio `ER >= 0.38` order-book momentum breakouts on liquid `[0.55, 0.88]` contracts with tight `-3.5¢` adverse-move stops.
+1. **Pillar A — Binary Complement & Multi-Outcome Sum Dislocation Arbitrage (`YES + NO < $0.985`)**:
+   - Pairs `<MARKET>_YES.POLYMARKET` and `<MARKET>_NO.POLYMARKET` contracts sharing the same binary event alongside mutually-exclusive `neg_risk_group_id` baskets (`sum(ask) < 0.985`) to lock riskless `$1.00` settlement payouts, harvesting early whenever `bid(YES) + bid(NO) >= 1.004`.
+2. **Pillar B (Primary) — Hard Near-Term (`<= 2027-01-03T12:00Z`) High-Certainty Convergence (`[0.84, 0.994]`)**:
+   - Strictly restricts directional convergence carry to contracts resolving **inside the contest window (`<= 2027-01-03T12:00:00Z`)**, cross-validated across Polymarket Gamma `endDate`, `instrument.expiration`, `event_id` ISO dates, and symbol date tokens, with a pre-contest-close freeze after `2027-01-02T22:00:00Z` (`<= 23:30Z` settlements or instant arb only).
+   - **L2 `1.2¢` Cumulative Bid-Support Depth Guard**: Requires external Polymarket CLOB L2 bid liquidity within `1.2¢` (`0.012`) below entry price `>= max($3,500, 2.5 * orderNotionalUsd)` before placing (or keeping) any bid so post-fill air-pocket drops cannot occur.
+3. **Pillar C — Near-Term (`<= Jan 4`) `ER >= 0.38` Microstructure Momentum & Patient Far-Dated Maker Unwinds**:
+   - Unwinds any far-dated (`> 2027-01-05`) legacy holdings patiently via **passive maker GTC limit sells** at `Math.max(bestBid, avg_cost - 0.004, fairMid - 0.002)` (repricing higher if mid rises, never dumping across thin wide bids), recycles `>= 0.995` converged holdings, and captures `ER >= 0.38` L2-supported near-term breakouts.
 
 ## Full-Capital Deployment, Adaptive `volume_cap` Slicing & High-Scale Daily Split Protection
 

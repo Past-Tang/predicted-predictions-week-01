@@ -10,6 +10,10 @@ const MIN_HOURS_BEFORE_END = 4;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 export const RACE_IN_WINDOW_RESOLUTION_CUTOFF_MS = Date.parse('2027-01-02T23:00:00Z');
+export const PILLAR_B_MAX_RESOLUTION_MS = Date.parse('2027-01-03T12:00:00Z');
+export const FAR_DATED_UNWIND_CUTOFF_MS = Date.parse('2027-01-05T23:59:59Z');
+export const PRE_CONTEST_CLOSE_FREEZE_MS = Date.parse('2027-01-02T22:00:00Z');
+export const PRE_CLOSE_SETTLEMENT_DEADLINE_MS = Date.parse('2027-01-02T23:30:00Z');
 
 const TOPIC_RULES = [
   { topic: 'TOPIC:CUBA', patterns: ['CUBA', 'CUBAN', 'DIAZ_CANEL', 'DAZ_CANEL', 'HAVANA'] },
@@ -193,6 +197,83 @@ export function computePassiveMakerGtcBuy(bestBid, bestAsk, priceIncrement = 0.0
   return formatTickLimitPrice(candidate, inc, 'floor');
 }
 
+const MONTH_INDEX = {
+  JANUARY: '01',
+  FEBRUARY: '02',
+  MARCH: '03',
+  APRIL: '04',
+  MAY: '05',
+  JUNE: '06',
+  JULY: '07',
+  AUGUST: '08',
+  SEPTEMBER: '09',
+  OCTOBER: '10',
+  NOVEMBER: '11',
+  DECEMBER: '12',
+};
+
+/**
+ * Parses authoritative contract resolution timestamp (ms UTC) across Polymarket Gamma `endDate`,
+ * predicted.gg `instrument.expiration`, `event_id` ISO suffix (`..._YYYY-MM-DD`), and symbol date tokens.
+ * Uses the latest explicit date when `event_id` or `expiration` reveals a far-dated horizon.
+ */
+export function parseContractResolutionMs({ gammaEndDate, instrumentExpiration, eventId, symbol } = {}) {
+  const candidates = [];
+
+  if (typeof gammaEndDate === 'number' && Number.isFinite(gammaEndDate) && gammaEndDate > 0) {
+    candidates.push(gammaEndDate);
+  } else if (typeof gammaEndDate === 'string' && gammaEndDate.trim()) {
+    const parsed = Date.parse(gammaEndDate);
+    if (Number.isFinite(parsed)) candidates.push(parsed);
+  }
+
+  if (typeof instrumentExpiration === 'string' && /^\d{4}-\d{2}-\d{2}/.test(instrumentExpiration.trim())) {
+    const parsed = Date.parse(`${instrumentExpiration.trim().slice(0, 10)}T12:00:00Z`);
+    if (Number.isFinite(parsed)) candidates.push(parsed);
+  }
+
+  const evtMatch = /(\d{4}-\d{2}-\d{2})/.exec(String(eventId ?? ''));
+  if (evtMatch) {
+    const parsed = Date.parse(`${evtMatch[1]}T05:00:00Z`);
+    if (Number.isFinite(parsed)) candidates.push(parsed);
+  }
+
+  const upperSym = String(symbol ?? '').toUpperCase();
+  const symFullDate = /(JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER)_(\d{1,2})_(202\d)/.exec(upperSym);
+  if (symFullDate) {
+    const mm = MONTH_INDEX[symFullDate[1]];
+    const dd = symFullDate[2].padStart(2, '0');
+    const yyyy = symFullDate[3];
+    const parsed = Date.parse(`${yyyy}-${mm}-${dd}T23:59:00Z`);
+    if (Number.isFinite(parsed)) candidates.push(parsed);
+  } else if (/_(2028|2029)_/.test(upperSym)) {
+    const yr = /_(2028|2029)_/.exec(upperSym)[1];
+    candidates.push(Date.parse(`${yr}-11-05T23:59:00Z`));
+  }
+
+  if (candidates.length === 0) return NaN;
+  return Math.max(...candidates);
+}
+
+/**
+ * Sums external Polymarket CLOB L2 bid liquidity (USD) within `maxDropBand` (default 1.2c = 0.012)
+ * below `entryPrice` (`[entryPrice - maxDropBand, entryPrice]`) to prevent post-fill air-pocket drops.
+ */
+export function computeCumulativeBidSupportUsd(bids, entryPrice, maxDropBand = 0.012) {
+  if (!Array.isArray(bids) || bids.length === 0 || !(entryPrice > 0)) return 0;
+  const minAcceptedBid = entryPrice - maxDropBand - 1e-9;
+  let cumulativeUsd = 0;
+  for (const level of bids) {
+    const px = Number(level.price);
+    const sz = Number(level.size);
+    if (!Number.isFinite(px) || !Number.isFinite(sz) || !(sz > 0)) continue;
+    if (px > entryPrice + 1e-9) continue;
+    if (px < minAcceptedBid) break;
+    cumulativeUsd += px * sz;
+  }
+  return cumulativeUsd;
+}
+
 /**
  * Extracts the underlying market key and side ("YES" or "NO") from a predicted.gg prediction symbol.
  */
@@ -314,8 +395,8 @@ export function parseClobOrderbook(doc, nearBand = 0.025) {
     askDepthNearShares,
     depthImbalance,
     depthRatio,
-    bids: bids.slice(0, 28),
-    asks: asks.slice(0, 28),
+    bids: bids.slice(0, 32),
+    asks: asks.slice(0, 32),
   };
 }
 
@@ -635,13 +716,20 @@ export async function discoverOpenPredictionUniverse({
 
     const drift = updateRingBufferAndDrift(ringBuffer, inst.symbol, book, gamma, nowMs);
     const parsedSym = splitPredictionSymbol(inst.symbol);
-    const daysToEnd = Number.isFinite(gamma.endsAtMs)
-      ? Math.max(0, (gamma.endsAtMs - nowMs) / DAY_MS)
+    const resolvedEndMs = parseContractResolutionMs({
+      gammaEndDate: gamma.endsAtMs,
+      instrumentExpiration: inst.expiration,
+      eventId: inst.event_id,
+      symbol: inst.symbol,
+    });
+    const effectiveEndsAtMs = Number.isFinite(resolvedEndMs) ? resolvedEndMs : gamma.endsAtMs;
+    const daysToEnd = Number.isFinite(effectiveEndsAtMs)
+      ? Math.max(0, (effectiveEndsAtMs - nowMs) / DAY_MS)
       : 30;
 
     const topicKey = extractTopicEntityKey(inst.symbol, inst.name || gamma.question, gamma.slug);
     const resolvesInWindow =
-      Number.isFinite(gamma.endsAtMs) && gamma.endsAtMs <= RACE_IN_WINDOW_RESOLUTION_CUTOFF_MS;
+      Number.isFinite(effectiveEndsAtMs) && effectiveEndsAtMs <= PILLAR_B_MAX_RESOLUTION_MS;
 
     const contract = {
       symbol: inst.symbol,
@@ -660,7 +748,7 @@ export async function discoverOpenPredictionUniverse({
       token: gamma.token,
       volume24hr: gamma.volume24hr,
       liquidityUsd: gamma.liquidityUsd,
-      endsAtMs: gamma.endsAtMs,
+      endsAtMs: effectiveEndsAtMs,
       daysToEnd,
       book,
       drift,

@@ -5,14 +5,18 @@
 // Pillar C: Active Microstructure Trend Breakouts (ER >= 0.38 on [0.55, 0.88]) & >= 0.994 Converged Capital Recycling
 
 import {
-  RACE_IN_WINDOW_RESOLUTION_CUTOFF_MS,
-  computeInsideSpreadMakerBuy,
+  FAR_DATED_UNWIND_CUTOFF_MS,
+  PILLAR_B_MAX_RESOLUTION_MS,
+  PRE_CLOSE_SETTLEMENT_DEADLINE_MS,
+  PRE_CONTEST_CLOSE_FREEZE_MS,
+  computeCumulativeBidSupportUsd,
   computePassiveMakerGtcBuy,
   estimateSharesFill,
   extractTopicEntityKey,
   formatOrderQty,
   formatTickLimitPrice,
   maxBuyUsdWithinSlippage,
+  parseContractResolutionMs,
 } from './polymarket-feeds.mjs';
 
 const GAMMA_RISK_AVERSION = 10;
@@ -66,8 +70,8 @@ export function computeBayesianPosterior(contract) {
  * of YES and NO to lock a deterministic $1.00 settlement payout (zero directional variance).
  */
 export function evaluateComplementArb(pair, equity, config = {}) {
-  const maxCombinedAsk = config.arbMaxCombinedAsk ?? 0.992;
-  const maxCombinedVwap = config.arbMaxCombinedVwap ?? 0.994;
+  const maxCombinedAsk = config.arbMaxCombinedAsk ?? 0.985;
+  const maxCombinedVwap = config.arbMaxCombinedVwap ?? 0.988;
   const maxLegSpread = config.arbMaxLegSpread ?? 0.020;
   const maxLegFrac = config.maxContractFrac ?? 0.075;
   const sliceMaxUsd = config.sliceMaxNotionalUsd ?? 5_000;
@@ -157,7 +161,7 @@ export function evaluateMultiOutcomeDislocations(contracts, equity, config = {})
   for (const [groupId, legs] of groups.entries()) {
     if (legs.length < 3) continue;
     const askSum = legs.reduce((s, l) => s + l.book.bestAsk, 0);
-    if (askSum >= 0.988 || askSum < 0.75) continue;
+    if (askSum >= 0.985 || askSum < 0.75) continue;
     const minShares = Math.max(...legs.map((l) => l.minQty), 5);
     const maxByDepth = Math.min(...legs.map((l) => l.book.askDepthNearShares * 0.5));
     const maxByBudget = maxLegUsd / Math.max(...legs.map((l) => l.book.bestAsk));
@@ -178,20 +182,33 @@ export function evaluateMultiOutcomeDislocations(contracts, equity, config = {})
 }
 
 export function evaluateConvergenceCarry(contract, equity, config = {}) {
-  const resolvesInWindow = Boolean(
-    contract.resolvesInWindow ??
-      (Number.isFinite(contract.endsAtMs) && contract.endsAtMs <= RACE_IN_WINDOW_RESOLUTION_CUTOFF_MS) ??
-      contract.daysToEnd <= 3.25,
-  );
-  const imminent72h = resolvesInWindow || contract.daysToEnd <= 3.25;
+  const nowMs = config.nowMs ?? Date.now();
+  const maxResolutionMs = config.pillarBMaxResolutionMs ?? PILLAR_B_MAX_RESOLUTION_MS;
+  const resolvedEndMs = parseContractResolutionMs({
+    gammaEndDate: contract.endsAtMs,
+    eventId: contract.eventId,
+    symbol: contract.symbol,
+  });
 
-  const minPrice = imminent72h ? (config.carryImminentMinPrice ?? 0.82) : (config.carrySecondaryMinPrice ?? 0.84);
-  const maxPrice = imminent72h ? (config.carryImminentMaxPrice ?? 0.994) : (config.carryMaxPrice ?? 0.986);
-  const maxSpread = imminent72h ? (config.carryMaxSpread ?? 0.030) : (config.carrySecondaryMaxSpread ?? 0.030);
+  // v4.2 Hard Near-Term Resolution Horizon Gate:
+  // Pillar-B [0.84, 0.994] directional convergence ONLY enters contracts resolving <= 2027-01-03T12:00:00Z!
+  if (!Number.isFinite(resolvedEndMs) || resolvedEndMs > maxResolutionMs) {
+    return null;
+  }
+  // Pre-Contest-Close Guard: after 2027-01-02T22:00Z, only allow entries resolving before 23:30Z
+  if (nowMs >= PRE_CONTEST_CLOSE_FREEZE_MS && resolvedEndMs > PRE_CLOSE_SETTLEMENT_DEADLINE_MS) {
+    return null;
+  }
+
+  const minPrice = config.carryImminentMinPrice ?? 0.84;
+  const maxPrice = config.carryImminentMaxPrice ?? 0.994;
+  const maxSpread = config.carryMaxSpread ?? 0.030;
   const maxCrossAskSpread = config.maxCrossAskSpread ?? 0.007;
   const minCrossAskNetYield = config.minCrossAskNetYield ?? 0.016;
   const minVolume24h = config.carryMinVolume24h ?? 10_000;
-  const minNearBidUsd = config.carryMinNearBidUsd ?? 1_500;
+  const minL2BidSupportUsd = config.minL2BidSupportUsd ?? 3_500;
+  const l2SupportMult = config.l2BidSupportMultiplier ?? 2.5;
+  const l2SupportBand = config.l2BidSupportBand ?? 0.012;
   const sliceMaxUsd = config.sliceMaxNotionalUsd ?? 7_500;
   const maxContractFrac = config.maxContractFrac ?? 0.075;
   const minSliceUsd = config.minOrderNotionalUsd ?? 500;
@@ -199,28 +216,15 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
   const { book, drift } = contract;
   if (book.bestBid < minPrice - 0.005) return null;
   if (book.spread > maxSpread + 1e-9) return null;
-  if (book.bidDepthNearUsd < minNearBidUsd) return null;
   if (contract.volume24hr < minVolume24h) return null;
 
   const shortDrift = drift?.shortDrift ?? 0;
   const hourlyDrift = drift?.hourlyDrift ?? 0;
   const dailyDrift = drift?.dailyDrift ?? 0;
 
-  // Require zero/bounded adverse momentum; allow 45d..115d ONLY on active upward catalyst or ultra-tight <=0.3c passive maker
   if (shortDrift < -0.0045 || hourlyDrift < -0.006) return null;
-  if (!imminent72h) {
-    if (contract.daysToEnd > 115) return null;
-    if (contract.daysToEnd > 45 && !(hourlyDrift >= 0.002 || book.spread <= 0.003)) return null;
-  }
   if (book.bestBid < 0.89 && (hourlyDrift < 0 || dailyDrift < -0.020)) return null;
 
-  const hasSolidBidSupport =
-    book.depthRatio >= 0.45 ||
-    book.bidDepthNearUsd >= (imminent72h ? 2_500 : 8_000);
-  if (!hasSolidBidSupport) return null;
-
-  // v4.1 Iron Rule: ONLY cross the ask immediately when spread <= 0.007 (0.7c) AND net yield to $1.00 >= +1.6%!
-  // Whenever 0.007 < spread <= 0.030 (or tight low-yield >0.984 books), post passive maker GTC buy at bid + 0.001 (<= 0.1c mark shock!)
   const netYieldFromAsk = (1.0 - book.bestAsk) / book.bestAsk;
   const tightSlipUsd = maxBuyUsdWithinSlippage(book.asks, 0.002);
   const canTakeTightHighYieldAsk =
@@ -228,8 +232,7 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
     netYieldFromAsk >= minCrossAskNetYield - 1e-9 &&
     book.bestAsk >= minPrice &&
     book.bestAsk <= maxPrice &&
-    tightSlipUsd >= minSliceUsd &&
-    (imminent72h || book.spread <= 0.003 + 1e-9);
+    tightSlipUsd >= minSliceUsd;
 
   const quoteObj = canTakeTightHighYieldAsk
     ? formatTickLimitPrice(book.bestAsk, contract.priceIncrement, 'nearest')
@@ -238,37 +241,44 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
   const entryRefPrice = quoteObj.price;
   if (entryRefPrice < minPrice - 1e-9 || entryRefPrice > maxPrice + 1e-9) return null;
 
+  // v4.2 L2 Cumulative Bid-Support Depth Guard (zero post-fill air-pocket drops!):
+  // Require cumulative external Polymarket L2 bid depth within 1.2c below entryPrice >= max($3,500, 2.5 * orderNotionalUsd)
+  const l2BidSupportUsd = computeCumulativeBidSupportUsd(book.bids, entryRefPrice, l2SupportBand);
+  if (l2BidSupportUsd < minL2BidSupportUsd) {
+    return null;
+  }
+  const maxSupportSafeUsd = l2BidSupportUsd / l2SupportMult;
+
   const pullToParYield = (1.0 - entryRefPrice) / entryRefPrice;
-  const minYield = imminent72h ? 0.008 : 0.014;
-  if (pullToParYield < minYield) return null;
+  if (pullToParYield < 0.006) return null;
 
   const bayes = computeBayesianPosterior(contract);
-  const effectiveDays = clamp(contract.daysToEnd, 0.5, 45);
+  const hoursLeft = Math.max(2, (resolvedEndMs - nowMs) / 3_600_000);
+  const effectiveDays = clamp(hoursLeft / 24, 0.2, 3.0);
   const dailyCarryVelocity = pullToParYield / effectiveDays;
   const timeDecayBoost = 1 / Math.sqrt(effectiveDays);
-  const inWindowSettlementBonus = imminent72h ? 6.0 : 0;
 
-  const convictionScale = imminent72h ? 1.0 : 0.80;
-  const rawSliceUsd = Math.min(equity * maxContractFrac * convictionScale, sliceMaxUsd);
+  const rawSliceUsd = Math.min(equity * maxContractFrac, sliceMaxUsd, maxSupportSafeUsd);
   const depthCapUsd = canTakeTightHighYieldAsk
     ? Math.min(rawSliceUsd, Math.max(tightSlipUsd, book.askDepthNearUsd * 0.55))
-    : Math.max(minSliceUsd + 250, book.bidDepthNearUsd * 0.85);
+    : rawSliceUsd;
   const desiredUsd = Math.min(rawSliceUsd, depthCapUsd);
   if (desiredUsd < minSliceUsd) return null;
 
   const formattedQty = formatOrderQty(desiredUsd / entryRefPrice, contract.qtyIncrement, contract.minQty);
   if (!formattedQty) return null;
   const targetUsd = formattedQty.qty * entryRefPrice;
-  if (targetUsd < minSliceUsd) return null;
+  if (targetUsd < minSliceUsd || l2BidSupportUsd + 1e-6 < Math.max(minL2BidSupportUsd, l2SupportMult * targetUsd)) {
+    return null;
+  }
 
   const executionStyle = canTakeTightHighYieldAsk ? 'CROSS_TIGHT_HIGH_YIELD_ASK' : 'PASSIVE_MAKER_LIMIT';
   const score =
-    2.5 +
-    inWindowSettlementBonus +
+    8.5 +
     dailyCarryVelocity * 180 +
     pullToParYield * 20 +
     timeDecayBoost * 1.4 +
-    Math.log10(Math.max(1_000, book.bidDepthNearUsd)) * 0.22 +
+    Math.log10(Math.max(3_500, l2BidSupportUsd)) * 0.35 +
     bayes.mppmUtility * 3;
 
   const topicKey = contract.topicKey || extractTopicEntityKey(contract.symbol, contract.name, contract.marketSlug);
@@ -282,12 +292,14 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
     eventId: contract.eventId,
     correlationGroupId: contract.correlationGroupId,
     topicKey,
-    resolvesInWindow: imminent72h,
+    endsAtMs: resolvedEndMs,
+    resolvesInWindow: true,
     limitPrice: entryRefPrice,
     limitPriceText: quoteObj.priceText,
     entryBidAtOpen: book.bestBid,
     entryAskAtOpen: book.bestAsk,
     entrySpreadAtOpen: book.spread,
+    l2BidSupportUsd,
     targetUsd,
     targetShares: formattedQty.qty,
     targetSharesText: formattedQty.qtyText,
@@ -295,7 +307,7 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
     posteriorProb: bayes.posteriorProb,
     spread: book.spread,
     score,
-    rationale: `carry(${canTakeTightHighYieldAsk ? 'tight-ask<=0.7c' : 'passive-maker<=0.1c-shock'}${imminent72h ? ',<=72h-settle' : ''}) px=${quoteObj.priceText} bid=${book.bestBid.toFixed(3)} ask=${book.bestAsk.toFixed(3)} yield=+${(pullToParYield * 100).toFixed(2)}% spr=${book.spread.toFixed(3)} dte=${contract.daysToEnd.toFixed(1)}d topic=${topicKey}`,
+    rationale: `carry(${canTakeTightHighYieldAsk ? 'tight-ask<=0.7c' : 'passive-maker'},<=Jan3) px=${quoteObj.priceText} l2Bid1.2c=$${Math.round(l2BidSupportUsd)} yield=+${(pullToParYield * 100).toFixed(2)}% spr=${book.spread.toFixed(3)} hLeft=${hoursLeft.toFixed(1)}h topic=${topicKey}`,
   };
 }
 
@@ -305,22 +317,36 @@ export function evaluateConvergenceCarry(contract, equity, config = {}) {
  * multi-level CLOB bid/ask depth ratio >= 1.65x, and positive probability repricing drift.
  */
 export function evaluateImbalanceMomentum(contract, equity, config = {}) {
+  const nowMs = config.nowMs ?? Date.now();
+  const maxMomentumResolutionMs = config.pillarCMaxResolutionMs ?? Date.parse('2027-01-04T12:00:00Z');
+  const resolvedEndMs = parseContractResolutionMs({
+    gammaEndDate: contract.endsAtMs,
+    eventId: contract.eventId,
+    symbol: contract.symbol,
+  });
+  if (!Number.isFinite(resolvedEndMs) || resolvedEndMs > maxMomentumResolutionMs) {
+    return null;
+  }
+  if (nowMs >= PRE_CONTEST_CLOSE_FREEZE_MS && resolvedEndMs > PRE_CLOSE_SETTLEMENT_DEADLINE_MS) {
+    return null;
+  }
+
   const minPrice = config.momMinPrice ?? 0.55;
   const maxPrice = config.momMaxPrice ?? 0.88;
   const maxSpread = config.momMaxSpread ?? 0.025;
   const maxCrossAskSpread = config.maxCrossAskSpread ?? 0.007;
   const minEfficiencyRatio = config.momMinEfficiencyRatio ?? 0.38;
   const minVolume24h = config.momMinVolume24h ?? 30_000;
-  const minNearBidUsd = config.momMinNearBidUsd ?? 1_500;
+  const minL2BidSupportUsd = config.minL2BidSupportUsd ?? 3_500;
+  const l2SupportMult = config.l2BidSupportMultiplier ?? 2.5;
+  const l2SupportBand = config.l2BidSupportBand ?? 0.012;
   const maxPillarCUsd = Math.min(config.maxPillarCNotionalUsd ?? 5_000, equity * (config.maxContractFrac ?? 0.075));
   const minSliceUsd = Math.min(config.minOrderNotionalUsd ?? 500, maxPillarCUsd);
 
   const { book, drift } = contract;
   if (book.bestAsk < minPrice || book.bestAsk > maxPrice) return null;
   if (book.spread > maxSpread + 1e-9) return null;
-  if (book.bidDepthNearUsd < minNearBidUsd) return null;
   if (contract.volume24hr < minVolume24h) return null;
-  if (contract.daysToEnd > 60) return null;
 
   const shortDrift = drift?.shortDrift ?? 0;
   const hourlyDrift = drift?.hourlyDrift ?? 0;
@@ -333,7 +359,6 @@ export function evaluateImbalanceMomentum(contract, equity, config = {}) {
     (hourlyDrift >= 0.008 && shortDrift >= 0) ||
     (book.depthRatio >= 1.65 && shortDrift >= 0.001 && hourlyDrift >= 0);
   if (!positiveBreakout) return null;
-  if (book.depthRatio < 0.35 && book.bidDepthNearUsd < 8_000) return null;
 
   const bayes = computeBayesianPosterior(contract);
   const netYieldToPar = (1.0 - book.bestAsk) / book.bestAsk;
@@ -347,22 +372,25 @@ export function evaluateImbalanceMomentum(contract, equity, config = {}) {
     ? formatTickLimitPrice(book.bestAsk, contract.priceIncrement, 'nearest')
     : computePassiveMakerGtcBuy(book.bestBid, book.bestAsk, contract.priceIncrement);
 
-  const desiredUsd = Math.min(maxPillarCUsd, Math.max(minSliceUsd + 100, book.bidDepthNearUsd * 0.45));
+  const l2BidSupportUsd = computeCumulativeBidSupportUsd(book.bids, quoteObj.price, l2SupportBand);
+  if (l2BidSupportUsd < minL2BidSupportUsd) return null;
+  const maxSupportSafeUsd = l2BidSupportUsd / l2SupportMult;
+
+  const desiredUsd = Math.min(maxPillarCUsd, maxSupportSafeUsd);
   if (desiredUsd < minSliceUsd) return null;
 
   const formattedQty = formatOrderQty(desiredUsd / quoteObj.price, contract.qtyIncrement, contract.minQty);
   if (!formattedQty) return null;
   const targetUsd = formattedQty.qty * quoteObj.price;
   if (targetUsd > maxPillarCUsd + 1e-6 || targetUsd < minSliceUsd) return null;
+  if (l2BidSupportUsd + 1e-6 < Math.max(minL2BidSupportUsd, l2SupportMult * targetUsd)) return null;
 
   const topicKey = contract.topicKey || extractTopicEntityKey(contract.symbol, contract.name, contract.marketSlug);
-  const timeBoost = contract.daysToEnd <= 7 ? 1.5 : 0.4;
   const score =
-    1.4 +
-    timeBoost +
+    2.9 +
     er * 1.8 +
     Math.max(0, hourlyDrift * 40 + dailyDrift * 12) +
-    Math.log(clamp(book.depthRatio, 0.5, 6)) * 0.35 +
+    Math.log10(Math.max(3_500, l2BidSupportUsd)) * 0.35 +
     bayes.mppmUtility * 4;
 
   return {
@@ -374,11 +402,13 @@ export function evaluateImbalanceMomentum(contract, equity, config = {}) {
     eventId: contract.eventId,
     correlationGroupId: contract.correlationGroupId,
     topicKey,
+    endsAtMs: resolvedEndMs,
     limitPrice: quoteObj.price,
     limitPriceText: quoteObj.priceText,
     entryBidAtOpen: book.bestBid,
     entryAskAtOpen: book.bestAsk,
     entrySpreadAtOpen: book.spread,
+    l2BidSupportUsd,
     targetUsd,
     targetShares: formattedQty.qty,
     targetSharesText: formattedQty.qtyText,
@@ -387,13 +417,27 @@ export function evaluateImbalanceMomentum(contract, equity, config = {}) {
     efficiencyRatio: er,
     spread: book.spread,
     score,
-    rationale: `mom(ER=${er.toFixed(2)},${canTakeTightBreakout ? 'tight-ask<=0.7c' : 'passive-maker'}) px=${quoteObj.priceText} bid=${book.bestBid.toFixed(3)} ask=${book.bestAsk.toFixed(3)} h1=+${(hourlyDrift * 100).toFixed(2)}c dte=${contract.daysToEnd.toFixed(1)}d topic=${topicKey}`,
+    rationale: `mom(ER=${er.toFixed(2)},<=Jan4) px=${quoteObj.priceText} l2Bid1.2c=$${Math.round(l2BidSupportUsd)} h1=+${(hourlyDrift * 100).toFixed(2)}c topic=${topicKey}`,
   };
 }
 
 /**
- * Evaluates alpha-driven exits (early arb harvest >= 1.004, carry convergence target >= 0.988,
- * momentum +2.5%..+5% take-profit or CLOB imbalance reversal).
+ * Computes patient passive maker GTC limit sell price for far-dated (> 2027-01-05) legacy holdings:
+ * `Math.max(bestBid, avgCost - 0.004, fairMid - 0.002)` snapped cleanly to `priceIncrement`
+ * so legacy capital recycles back into cash without ever dumping across a wide thin bid!
+ */
+export function computePatientFarDatedMakerSell({ avgCost, bestBid = 0, fairMid = 0, priceIncrement = 0.001 }) {
+  const inc = Number(priceIncrement) > 0 ? Number(priceIncrement) : 0.001;
+  const costFloor = avgCost > 0 ? avgCost - 0.004 : 0;
+  const midTarget = fairMid > 0 ? fairMid - 0.002 : 0;
+  const rawPrice = Math.max(bestBid > 0 ? bestBid : 0, costFloor, midTarget);
+  const clamped = clamp(rawPrice, inc, 1 - inc);
+  return formatTickLimitPrice(clamped, inc, inc >= 0.01 - 1e-9 ? 'nearest' : 'nearest');
+}
+
+/**
+ * Evaluates alpha-driven exits (early arb harvest >= 1.004, patient maker unwind of far-dated >2027-01-05 legacy positions,
+ * >= 0.994 converged capital recycling, and Pillar C profit/stop exits).
  */
 export function evaluateAlphaExits({ positionsBySymbol, contractsBySymbol, eventPairs, positionMeta = {} }) {
   const exits = [];
@@ -434,75 +478,86 @@ export function evaluateAlphaExits({ positionsBySymbol, contractsBySymbol, event
     }
   }
 
-  // 2) Check directional Pillar B / Pillar C positions (including close_only rotated-off holdings via venue markPrice)
+  // 2) Check directional positions (including patient passive maker unwind of far-dated >2027-01-05 legacy positions!)
   for (const [symbol, pos] of positionsBySymbol.entries()) {
     if (!(pos.qty > 0) || handledSymbols.has(symbol)) continue;
     const contract = contractsBySymbol.get(symbol);
     const meta = positionMeta[symbol] ?? {};
+    const avgCost = Number(pos.avgCost || meta.entryPrice || 0);
     const entryPrice = Number(meta.entryPrice || pos.avgCost || 0);
 
-    if (!contract) {
-      // Handle close_only / rotated-off holdings using live venue markPrice from /v1/positions
-      const exitQtyFmt = formatOrderQty(pos.qty, 0.01, 5);
-      const venueMark = Number(pos.markPrice ?? 0);
-      const isYearEnd = symbol.includes('DECEMBER_31') || symbol.includes('_2026_');
-      if (exitQtyFmt && venueMark > 0 && (venueMark >= 0.994 || (!isYearEnd && entryPrice > 0 && venueMark >= entryPrice + 0.018))) {
-        exits.push({
-          symbol,
-          qtyText: exitQtyFmt.qtyText,
-          qty: exitQtyFmt.qty,
-          orderType: 'market',
-          reason: `pillar_c_recycle_rotated_holding(mark=${venueMark.toFixed(3)},entry=${entryPrice.toFixed(3)})`,
-        });
-      }
-      continue;
-    }
+    const resolutionMs = parseContractResolutionMs({
+      gammaEndDate: contract?.endsAtMs,
+      instrumentExpiration: pos.expiration,
+      eventId: contract?.eventId || pos.eventId,
+      symbol,
+    });
+    const isFarDated = Number.isFinite(resolutionMs) && resolutionMs > FAR_DATED_UNWIND_CUTOFF_MS;
 
-    const exitQtyFmt = formatOrderQty(pos.qty, contract.qtyIncrement, contract.minQty);
+    const qtyInc = contract?.qtyIncrement ?? pos.qtyIncrement ?? 0.01;
+    const minQty = contract?.minQty ?? pos.minQty ?? 5;
+    const priceInc = contract?.priceIncrement ?? pos.priceIncrement ?? 0.01;
+    const exitQtyFmt = formatOrderQty(pos.qty, qtyInc, minQty);
     if (!exitQtyFmt) continue;
 
-    const pillar = meta.pillar || (entryPrice >= 0.88 ? 'B_CONVERGENCE_CARRY' : 'C_IMBALANCE_MOMENTUM');
-    const bid = contract.book.bestBid;
-    const mid = contract.book.mid;
-    const harvestLimit = formatTickLimitPrice(bid, contract.priceIncrement, 'floor');
-
-    // Immediate >= 0.994 capital recycling (or >= 0.991 on >10d non-window holdings) so capital compounds into Dec-31/Jan-2 yields!
-    if (bid >= 0.994 || (contract.daysToEnd > 10 && bid >= 0.991)) {
+    // v4.2 Patient Maker Unwind of Far-Dated (> 2027-01-05) Legacy Positions:
+    // NEVER dump at a thin wide bid! Post passive maker GTC limit sell at max(bestBid, avgCost - 0.004, fairMid - 0.002)
+    if (isFarDated) {
+      const liveBid = contract?.book?.bestBid ?? Number(pos.markPrice ?? 0);
+      const fairMid = contract?.book?.mid ?? liveBid;
+      const makerSell = computePatientFarDatedMakerSell({
+        avgCost,
+        bestBid: liveBid,
+        fairMid,
+        priceIncrement: priceInc,
+      });
       exits.push({
         symbol,
         qtyText: exitQtyFmt.qtyText,
         qty: exitQtyFmt.qty,
         orderType: 'limit',
-        limitPriceText: harvestLimit.priceText,
-        reason: `pillar_c_capital_recycle_converged(bid=${bid.toFixed(3)},dte=${contract.daysToEnd.toFixed(1)}d)`,
+        limitPriceText: makerSell.priceText,
+        patientFarDatedUnwind: true,
+        reason: `patient_maker_far_dated_unwind(px=${makerSell.priceText},avg=${avgCost.toFixed(3)},mid=${fairMid.toFixed(3)},end=${new Date(resolutionMs).toISOString().slice(0, 10)})`,
       });
       continue;
     }
 
-    // Recycle profitable long-dated (>45d) legacy positions (+1.8c gain) into high-velocity <=72h settlements
-    if (contract.daysToEnd > 45 && entryPrice > 0 && bid >= entryPrice + 0.018) {
-      exits.push({
-        symbol,
-        qtyText: exitQtyFmt.qtyText,
-        qty: exitQtyFmt.qty,
-        orderType: 'limit',
-        limitPriceText: harvestLimit.priceText,
-        reason: `pillar_c_recycle_long_dated_winner(dte=${contract.daysToEnd.toFixed(0)}d,bid=${bid.toFixed(3)},entry=${entryPrice.toFixed(3)})`,
-      });
-      continue;
-    }
-
-    if (pillar === 'B_CONVERGENCE_CARRY') {
-      if (!contract.resolvesInWindow && entryPrice > 0 && bid >= entryPrice + 0.022) {
+    if (!contract) {
+      const venueMark = Number(pos.markPrice ?? 0);
+      if (venueMark >= 0.996) {
+        const lim = formatTickLimitPrice(venueMark, priceInc, 'floor');
         exits.push({
           symbol,
           qtyText: exitQtyFmt.qtyText,
           qty: exitQtyFmt.qty,
           orderType: 'limit',
-          limitPriceText: harvestLimit.priceText,
-          reason: `pillar_b_bid_profit_harvest(bid=${bid.toFixed(3)},entry=${entryPrice.toFixed(3)})`,
+          limitPriceText: lim.priceText,
+          reason: `pillar_c_recycle_rotated_converged(mark=${venueMark.toFixed(3)}>=0.996)`,
         });
-      } else if (entryPrice > 0 && mid <= entryPrice - 0.055) {
+      }
+      continue;
+    }
+
+    const pillar = meta.pillar || (entryPrice >= 0.84 ? 'B_CONVERGENCE_CARRY' : 'C_IMBALANCE_MOMENTUM');
+    const bid = contract.book.bestBid;
+    const mid = contract.book.mid;
+    const harvestLimit = formatTickLimitPrice(bid, contract.priceIncrement, 'floor');
+
+    if (bid >= 0.995) {
+      exits.push({
+        symbol,
+        qtyText: exitQtyFmt.qtyText,
+        qty: exitQtyFmt.qty,
+        orderType: 'limit',
+        limitPriceText: harvestLimit.priceText,
+        reason: `pillar_c_capital_recycle_converged(bid=${bid.toFixed(3)}>=0.995)`,
+      });
+      continue;
+    }
+
+    if (pillar === 'B_CONVERGENCE_CARRY') {
+      if (entryPrice > 0 && mid <= entryPrice - 0.055) {
         exits.push({
           symbol,
           qtyText: exitQtyFmt.qtyText,

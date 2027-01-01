@@ -129,6 +129,31 @@ export async function runCycle(runtime) {
     maxGammaPages: 20,
   });
 
+  // Enrich any rotated/close_only held positions with exact predicted.gg instrument increments & expiration
+  for (const [sym, pos] of positionsBySymbol.entries()) {
+    const knownInst = universe.instrumentsBySymbol.get(sym);
+    if (knownInst) {
+      pos.priceIncrement = Number(knownInst.price_increment ?? 0.001) || 0.001;
+      pos.qtyIncrement = Number(knownInst.qty_increment ?? 0.01) || 0.01;
+      pos.minQty = Number(knownInst.min_qty ?? 5) || 5;
+      pos.expiration = knownInst.expiration || null;
+      pos.eventId = pos.eventId || knownInst.event_id || null;
+    } else {
+      try {
+        const instDoc = await predictedApiJson(baseUrl, apiKey, `/v1/instruments/${encodeURIComponent(sym)}`);
+        pos.priceIncrement = Number(instDoc?.price_increment ?? 0.01) || 0.01;
+        pos.qtyIncrement = Number(instDoc?.qty_increment ?? 0.01) || 0.01;
+        pos.minQty = Number(instDoc?.min_qty ?? 5) || 5;
+        pos.expiration = instDoc?.expiration || null;
+        pos.eventId = pos.eventId || instDoc?.event_id || null;
+      } catch {
+        pos.priceIncrement = 0.01;
+        pos.qtyIncrement = 0.01;
+        pos.minQty = 5;
+      }
+    }
+  }
+
   // 2) Compute fairDriftEquity (neutralizing entry ask-bid spread mark shock) & evaluate UTC daily split guard
   const midEquity = computeMidValuedEquity(equity, positionsBySymbol, universe.contractsBySymbol);
   const fairDriftEquity = computeFairDriftEquity(
@@ -146,6 +171,7 @@ export async function runCycle(runtime) {
     riskConfig,
     !splitGuard.allowNewEntries,
     universe.contractsBySymbol,
+    positionsBySymbol,
   );
   const cancelledOrderIds = new Set();
   for (const stale of staleOrders) {
@@ -199,23 +225,27 @@ export async function runCycle(runtime) {
 
   const allExits = [...protectiveExits, ...alphaExits];
 
-  // 4) Score 3-pillar Bayesian alpha signals & apply MPPM(gamma=10) cash/correlation budget
+  // 4) Score 3-pillar Bayesian alpha signals & apply MPPM(gamma=10) cash/correlation/L2-depth budget
+  const cycleNowMs = Date.now();
   const { ranked, counts } = buildRankedSignals({
     contracts: universe.contracts,
     eventPairs: universe.eventPairs,
     equity,
-    config: riskConfig,
+    config: { ...riskConfig, nowMs: cycleNowMs },
   });
 
   const postExitPositions = new Map(positionsBySymbol);
   let projectedCash = cash;
   let projectedBp = predictionBuyingPower;
   for (const ex of allExits) {
-    const c = universe.contractsBySymbol.get(ex.symbol);
-    const estProceeds = ex.qty * (c?.book?.bestBid ?? postExitPositions.get(ex.symbol)?.avgCost ?? 0);
-    projectedCash += estProceeds;
-    projectedBp += estProceeds;
-    postExitPositions.delete(ex.symbol);
+    // Only credit immediate cash proceeds for immediate marketable exits; patient passive maker unwinds credit cash once filled
+    if (!ex.patientFarDatedUnwind) {
+      const c = universe.contractsBySymbol.get(ex.symbol);
+      const estProceeds = ex.qty * (c?.book?.bestBid ?? postExitPositions.get(ex.symbol)?.avgCost ?? 0);
+      projectedCash += estProceeds;
+      projectedBp += estProceeds;
+      postExitPositions.delete(ex.symbol);
+    }
   }
 
   const allocation = allocateRiskBudgetedEntries({
@@ -247,7 +277,12 @@ export async function runCycle(runtime) {
   for (const ex of allExits) {
     if (isSymbolInOrderBackoff(botState, ex.symbol, nowMs)) continue;
     const c = universe.contractsBySymbol.get(ex.symbol);
-    const formattedExitQty = formatOrderQty(ex.qty ?? ex.qtyText, c?.qtyIncrement ?? 0.01, c?.minQty ?? 5);
+    const pos = positionsBySymbol.get(ex.symbol);
+    const formattedExitQty = formatOrderQty(
+      ex.qty ?? ex.qtyText,
+      c?.qtyIncrement ?? pos?.qtyIncrement ?? 0.01,
+      c?.minQty ?? pos?.minQty ?? 5,
+    );
     if (!formattedExitQty) continue;
 
     const previewSeq = botState.seq + 1;
@@ -277,7 +312,9 @@ export async function runCycle(runtime) {
         body: JSON.stringify(req),
       });
       ordersSubmitted += 1;
-      delete botState.positionsMeta[ex.symbol];
+      if (accepted.order?.status === 'filled') {
+        delete botState.positionsMeta[ex.symbol];
+      }
       console.log(
         `  [EXIT] SELL ${req.qty} ${req.symbol} ${useLimit ? `@ ${req.limit_price}` : '(mkt)'} id=${req.client_order_id} order=${accepted.receipt?.order_id ?? ''} reason=${ex.reason}`,
       );
@@ -448,7 +485,7 @@ async function main() {
   };
 
   console.log(
-    `Bayes Resolution Arb v4.1 initialized (mode=${flags.dryRun ? 'DRY-RUN (0 orders sent)' : `LIVE commit8=${commit8}`}, poll=${pollSec}s)`,
+    `Bayes Resolution Arb v4.2 initialized (mode=${flags.dryRun ? 'DRY-RUN (0 orders sent)' : `LIVE commit8=${commit8}`}, poll=${pollSec}s)`,
   );
 
   while (true) {

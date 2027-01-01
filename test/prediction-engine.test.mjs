@@ -8,6 +8,10 @@ import { renderBayesianCrestPng } from '../src/avatar.mjs';
 import { computeBindNonce, validateBindDocument } from '../src/bind.mjs';
 import { extractVolumeCapMaxQty } from '../src/bot.mjs';
 import {
+  FAR_DATED_UNWIND_CUTOFF_MS,
+  PILLAR_B_MAX_RESOLUTION_MS,
+  PRE_CONTEST_CLOSE_FREEZE_MS,
+  computeCumulativeBidSupportUsd,
   computeInsideSpreadMakerBuy,
   computePassiveMakerGtcBuy,
   contractSymbol,
@@ -17,6 +21,7 @@ import {
   isMarketTradableAndClean,
   maxBuyUsdWithinSlippage,
   parseClobOrderbook,
+  parseContractResolutionMs,
   splitPredictionSymbol,
   updateRingBufferAndDrift,
 } from '../src/polymarket-feeds.mjs';
@@ -37,6 +42,7 @@ import {
 } from '../src/risk.mjs';
 import {
   buildRankedSignals,
+  computePatientFarDatedMakerSell,
   evaluateAlphaExits,
   evaluateComplementArb,
   evaluateConvergenceCarry,
@@ -50,10 +56,11 @@ function makeSyntheticContract({
   eventId = 'evt_fed_cut_jan',
   bid = 0.91,
   ask = 0.92,
-  bidSize = 2500,
-  askSize = 1200,
+  bidSize = 9000,
+  askSize = 6000,
   volume24hr = 85_000,
-  daysToEnd = 5,
+  daysToEnd = 1.2,
+  endsAtMs = null,
   shortDrift = 0.004,
   hourlyDrift = 0.005,
 } = {}) {
@@ -68,6 +75,7 @@ function makeSyntheticContract({
       { price: String(ask), size: String(askSize) },
     ],
   });
+  const effectiveEndMs = endsAtMs ?? Date.parse('2027-01-02T18:00:00Z');
   return {
     symbol,
     side,
@@ -81,17 +89,18 @@ function makeSyntheticContract({
     token: `tok_${symbol}`,
     volume24hr,
     liquidityUsd: 120_000,
-    endsAtMs: Date.now() + daysToEnd * 86_400_000,
+    endsAtMs: effectiveEndMs,
     daysToEnd,
     book,
     drift: {
-      sampleCount: 4,
+      sampleCount: 5,
       shortDrift,
       hourlyDrift,
       dailyDrift: hourlyDrift * 2,
       microEdge: book.microprice - book.mid,
+      efficiencyRatio: 0.65,
     },
-    wideSpread: book.spread > 0.025,
+    wideSpread: book.spread > 0.030,
   };
 }
 
@@ -364,13 +373,142 @@ test('Pillar B <=72h [0.82, 0.992] High-Yield Convergence, ER >= 0.38 Pillar C, 
   });
   const recycles = evaluateAlphaExits({
     positionsBySymbol: new Map([
-      ['CONVERGED_DEC31_NO.POLYMARKET', { qty: 1219.87, qtyText: '1219.87', avgCost: 0.981, markPrice: 0.995 }],
-      ['ROTATED_2028_NO.POLYMARKET', { qty: 681.04, qtyText: '681.04', avgCost: 0.881, markPrice: 0.905 }],
+      ['CONVERGED_DEC31_NO.POLYMARKET', { qty: 1219.87, qtyText: '1219.87', avgCost: 0.981, markPrice: 0.996, eventId: 'evt_btc_2027-01-01' }],
+      ['FAR_DATED_CUBA_FEB_NO.POLYMARKET', { qty: 3286.61345, qtyText: '3286.61345', avgCost: 0.960, markPrice: 0.944, eventId: 'evt_cuban_regime_falls_by_2027-02-01', priceIncrement: 0.001 }],
     ]),
     contractsBySymbol: new Map([['CONVERGED_DEC31_NO.POLYMARKET', convergedContract]]),
     eventPairs: [],
   });
-  assert.equal(recycles.length, 2, 'Expected both >=0.994 converged and rotated +2.4c long-dated holdings to recycle');
+  assert.equal(recycles.length, 2, 'Expected both >=0.995 near-term converged and >2027-01-05 far-dated patient maker unwind');
+  const farUnwind = recycles.find((e) => e.symbol === 'FAR_DATED_CUBA_FEB_NO.POLYMARKET');
+  assert.ok(farUnwind);
+  assert.equal(farUnwind.qtyText, '3286.61');
+  assert.equal(farUnwind.orderType, 'limit');
+  // Patient maker sell at avgCost - 0.004 = 0.956 (NOT dumped at 0.944 mark_price!)
+  assert.equal(farUnwind.limitPriceText, '0.956');
+});
+
+test('v4.2 Near-Term <=Jan-3 Horizon Gate, L2 1.2c Bid-Support Air-Pocket Guard, Patient Unwind & Pre-Close Freeze', () => {
+  const jan1NowMs = Date.parse('2027-01-01T01:00:00Z');
+
+  // 1) Multi-source resolution parser catches far-dated event_id suffix (`_2027-02-01`) even if gammaEndDate looks earlier
+  const diazEndMs = parseContractResolutionMs({
+    gammaEndDate: Date.parse('2027-02-01T04:59:00Z'),
+    eventId: 'evt_miguel_d_az_canel_out_as_leader_of_cuba_by_2027-02-01',
+    symbol: 'MIGUEL_DIAZ_CANEL_OUT_AS_LEADER_OF_CUBA_B_41E9B417_NO.POLYMARKET',
+  });
+  assert.ok(diazEndMs > FAR_DATED_UNWIND_CUTOFF_MS);
+  assert.ok(diazEndMs > PILLAR_B_MAX_RESOLUTION_MS);
+
+  // Far-dated Pillar B candidate (2027-02-01 > 2027-01-03T12:00Z) is HARD REJECTED!
+  const farDatedCuba = makeSyntheticContract({
+    symbol: 'MIGUEL_DIAZ_CANEL_OUT_AS_LEADER_OF_CUBA_B_41E9B417_NO.POLYMARKET',
+    side: 'NO',
+    eventId: 'evt_miguel_d_az_canel_out_as_leader_of_cuba_by_2027-02-01',
+    bid: 0.890,
+    ask: 0.900,
+    bidSize: 15000,
+    askSize: 15000,
+    endsAtMs: Date.parse('2027-02-01T04:59:00Z'),
+    daysToEnd: 31,
+  });
+  assert.equal(evaluateConvergenceCarry(farDatedCuba, 100_000, { nowMs: jan1NowMs }), null);
+
+  // 2) L2 1.2c Cumulative Bid-Support Air-Pocket Guard:
+  // A contract resolving 2027-01-02 with only $1,200 support within 1.2c below entry (and deep bids far down at 0.815!) MUST BE REJECTED!
+  const airPocketBook = parseClobOrderbook({
+    asset_id: 'tok_air_pocket',
+    bids: [
+      { price: '0.815', size: '50000' }, // Deep bid 7.5c below entry -> air pocket!
+      { price: '0.885', size: '400' },
+      { price: '0.890', size: '900' },   // Total within [0.879, 0.891] = 400*0.885 + 900*0.890 = $1,155 < $3,500!
+    ],
+    asks: [
+      { price: '0.905', size: '8000' },
+      { price: '0.898', size: '5000' },
+    ],
+  });
+  const supportWithin12Mils = computeCumulativeBidSupportUsd(airPocketBook.bids, 0.891, 0.012);
+  assert.ok(supportWithin12Mils < 3_500, `Expected < $3,500 within 1.2c, got ${supportWithin12Mils}`);
+
+  const airPocketNearTerm = {
+    ...makeSyntheticContract({
+      symbol: 'AIR_POCKET_JAN2_NO.POLYMARKET',
+      side: 'NO',
+      eventId: 'evt_air_pocket_2027-01-02',
+      endsAtMs: Date.parse('2027-01-02T18:00:00Z'),
+      daysToEnd: 1.5,
+    }),
+    book: airPocketBook,
+  };
+  assert.equal(evaluateConvergenceCarry(airPocketNearTerm, 100_000, { nowMs: jan1NowMs }), null);
+
+  // Moderate L2 bid support ($6,000 within 1.2c >= $3,500) passes AND caps order size <= $6,000 / 2.5 = $2,400!
+  const moderateSupportBook = parseClobOrderbook({
+    asset_id: 'tok_mod_support',
+    bids: [
+      { price: '0.945', size: '3150' },
+      { price: '0.950', size: '3180' }, // Total within 1.2c = ~$5,998
+    ],
+    asks: [
+      { price: '0.960', size: '9000' },
+      { price: '0.955', size: '9000' },
+    ],
+  });
+  const modNearTerm = {
+    ...makeSyntheticContract({
+      symbol: 'SOLID_JAN2_NO.POLYMARKET',
+      side: 'NO',
+      eventId: 'evt_solid_2027-01-02',
+      endsAtMs: Date.parse('2027-01-02T18:00:00Z'),
+      daysToEnd: 1.5,
+    }),
+    book: moderateSupportBook,
+  };
+  const modSig = evaluateConvergenceCarry(modNearTerm, 100_000, { nowMs: jan1NowMs });
+  assert.ok(modSig);
+  assert.ok(modSig.targetUsd <= modSig.l2BidSupportUsd / 2.5 + 0.01);
+
+  // 3) Patient Maker Far-Dated Unwind pricing, air-pocket wide-bid protection & underpriced legacy sell repricing
+  const diazMakerSell = computePatientFarDatedMakerSell({
+    avgCost: 0.89,
+    bestBid: 0.57,
+    fairMid: 0.72,
+    priceIncrement: 0.01,
+  });
+  assert.equal(diazMakerSell.priceText, '0.89');
+
+  const hollandeMakerSell = computePatientFarDatedMakerSell({
+    avgCost: 0.9344,
+    bestBid: 0.939,
+    fairMid: 0.9395,
+    priceIncrement: 0.001,
+  });
+  assert.equal(hollandeMakerSell.priceText, '0.939');
+
+  // 4) Pre-Contest-Close Freeze (after 2027-01-02T22:00Z): blocks 2027-01-03T04:59Z entry while allowing <=23:30Z settlement
+  const postFreezeNowMs = PRE_CONTEST_CLOSE_FREEZE_MS + 10 * 60_000;
+  const jan3AfterClose = makeSyntheticContract({
+    symbol: 'JAN3_MORNING_NO.POLYMARKET',
+    side: 'NO',
+    eventId: 'evt_jan3_2027-01-03',
+    bid: 0.950,
+    ask: 0.953,
+    endsAtMs: Date.parse('2027-01-03T04:59:00Z'),
+    daysToEnd: 0.3,
+  });
+  assert.equal(evaluateConvergenceCarry(jan3AfterClose, 100_000, { nowMs: postFreezeNowMs }), null);
+
+  const pre2330Settle = makeSyntheticContract({
+    symbol: 'JAN2_2300Z_NO.POLYMARKET',
+    side: 'NO',
+    eventId: 'evt_jan2_late',
+    bid: 0.950,
+    ask: 0.953,
+    endsAtMs: Date.parse('2027-01-02T23:00:00Z'),
+    daysToEnd: 0.04,
+  });
+  assert.ok(evaluateConvergenceCarry(pre2330Settle, 100_000, { nowMs: postFreezeNowMs }));
 });
 
 test('MPPM(gamma=10) v4.0 Full-Capital Guard: 85-95% deployment, <=$7.5k/mkt, +2.2%/-0.6% trailing lock, -1.10% stop & 0.88x volume_cap', () => {

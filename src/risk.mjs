@@ -4,9 +4,15 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
+  FAR_DATED_UNWIND_CUTOFF_MS,
+  PILLAR_B_MAX_RESOLUTION_MS,
+  PRE_CLOSE_SETTLEMENT_DEADLINE_MS,
+  PRE_CONTEST_CLOSE_FREEZE_MS,
+  computeCumulativeBidSupportUsd,
   extractTopicEntityKey,
   formatOrderQty,
   formatTickLimitPrice,
+  parseContractResolutionMs,
   splitPredictionSymbol,
 } from './polymarket-feeds.mjs';
 
@@ -14,32 +20,38 @@ const COMMIT8_RE = /^[0-9a-f]{8}$/;
 const RACE_ORDER_ID_RE = /^mf1\.[0-9a-f]{8}\.[0-9]+$/;
 const QTY_STEP_DECIMAL_RE = /^[0-9]+(\.[0-9]{1,2})?$/;
 
-// v4.0 High-Scale Continuous Daily Trailing Profit-Lock (no premature micro-profit halt!)
+// v4.2 High-Scale Continuous Daily Trailing Profit-Lock (no premature micro-profit halt!)
 export const UTC_PROFIT_RATCHET_TIERS = [
   { tier: 1, triggerReturn: 0.0220, lockOffset: 0.0060 },
 ];
 
-export const RISK_SCHEMA_VERSION = '4.1';
+export const RISK_SCHEMA_VERSION = '4.2';
 
 export const DEFAULT_RISK_CONFIG = {
-  minCashBufferFrac: 0.05,            // Deploy up to 95% of cash (and up to 125% equity when buying power permits)
-  maxTotalDeployedFrac: 1.25,         // Up to 1.25x equity across diversified near-term resolutions when domain BP permits
+  minCashBufferFrac: 0.05,            // Deploy up to 95% of cash across true near-term <=Jan-3 resolutions
+  maxTotalDeployedFrac: 1.25,         // Up to 1.25x equity when domain BP permits
   maxContractFrac: 0.075,             // Max 7.5% equity ($7,500) per contract
   maxTopicFrac: 0.160,                // Max 16.0% equity ($16,000) combined across at most 2 contracts per topic
   maxContractsPerTopic: 2,            // Up to 2 distinct contracts per macro topic
-  maxPillarCNotionalUsd: 5_000,       // Active ER >= 0.38 momentum max $5,000 per market
-  maxNewNotionalPerCycleUsd: 45_000,  // Deploy idle cash steadily via passive maker / tight <=0.7c asks
-  sliceMaxNotionalUsd: 7_500,         // Up to $7,500 per market (adaptive to 422 volume_cap * 0.88)
+  maxPillarCNotionalUsd: 5_000,       // Active ER >= 0.38 near-term momentum max $5,000 per market
+  maxNewNotionalPerCycleUsd: 45_000,  // Deploy idle cash across true near-term Jan-1/Jan-2/Jan-3 wave
+  sliceMaxNotionalUsd: 7_500,         // Up to $7,500 per market (capped by L2 1.2c bid support / 2.5!)
   minOrderNotionalUsd: 500,           // Minimum meaningful order slice
+  minL2BidSupportUsd: 3_500,          // Minimum $3,500 L2 bid liquidity within 1.2c below entryPrice
+  l2BidSupportMultiplier: 2.5,        // Require L2 bid support within 1.2c >= 2.5 * orderNotionalUsd
+  l2BidSupportBand: 0.012,            // 1.2c L2 bid-support measurement window below entryPrice
+  maxCrossAskSpread: 0.007,           // Never cross asks > 0.7c
+  minCrossAskNetYield: 0.016,         // Never cross asks unless net yield to $1.00 >= +1.6%
   maxConcurrentEvents: 24,            // 14-24 diversified near-term contracts
-  carryTrueBidDropStopDelta: -0.035,  // Only stop/liquidate Pillar B [0.84, 0.995] if live bid drops >= 3.5c below entryBidAtOpen!
+  carryTrueBidDropStopDelta: -0.035,  // Only stop near-term Pillar B [0.84, 0.995] if live bid drops >= 3.5c below entryBidAtOpen
   carryMidThesisBreakDelta: -0.055,   // -5.5c real mid-probability drop fallback
   momentumMidStopDelta: -0.035,       // Tight -3.5c adverse mid-move stop for Pillar C
   dailyTrailArmReturn: 0.0220,        // Arm daily trailing profit-lock ONLY once dayPeakReturn >= +2.20%
   dailyTrailGiveback: 0.0060,         // Trail continuously at dayPeakReturn - 0.60%
   utcDailyEntryPausePct: -0.0085,     // Pause new entries at -0.85% fair-drift daily return
-  utcDailyHardFairStopPct: -0.0110,   // -1.10% hard daily stop evaluated on fairDriftEquity (immune to entry ask-bid spread gap!)
-  staleOrderMaxAgeMs: 4 * 60_000,     // Refresh unfilled resting limit orders after 4 minutes during Dec-31 wave
+  utcDailyHardFairStopPct: -0.0110,   // -1.10% hard daily stop evaluated on fairDriftEquity
+  staleOrderMaxAgeMs: 4 * 60_000,     // Refresh unfilled resting BUY limit orders after 4 minutes
+  staleSellUnwindMaxAgeMs: 45 * 60_000, // Keep patient maker SELL unwinds resting up to 45m unless fairMid rises!
   orderRejectBackoffMs: 10 * 60_000,  // 10-minute per-symbol backoff on non-volume_cap HTTP 422 rejection
 };
 
@@ -77,10 +89,14 @@ export function loadPersistedBotState(stateFilePath) {
       orderBackoffUntil: raw?.orderBackoffUntil && typeof raw.orderBackoffUntil === 'object' ? raw.orderBackoffUntil : {},
       ringBuffer: raw?.ringBuffer && typeof raw.ringBuffer === 'object' ? raw.ringBuffer : {},
     };
-    // v4.1 Startup Auto-Clear: wipe artificial v4.0 bid-ask spread mark halt (`utc_daily_hard_mark_stop`)
+    // v4.2 Startup Auto-Clear: wipe artificial v4.0/v4.1 mark-at-bid or empty-bid air-pocket halts
+    // (`utc_daily_hard_mark_stop`, `utc_daily_hard_fair_drift_stop`, `utc_entry_pause_only`) so v4.2 re-evaluates true ask-anchored fairDriftEquity cleanly
+    const legacyHalt = String(loaded.haltReason ?? '');
     if (
       raw?.riskSchemaVersion !== RISK_SCHEMA_VERSION &&
-      String(loaded.haltReason ?? '').includes('utc_daily_hard_mark_stop')
+      (legacyHalt.includes('utc_daily_hard_mark_stop') ||
+        legacyHalt.includes('utc_daily_hard_fair_drift_stop') ||
+        legacyHalt.includes('utc_entry_pause_only'))
     ) {
       loaded.haltedForUtcDay = false;
       loaded.pausedNewEntriesForUtcDay = false;
@@ -198,9 +214,11 @@ export function selectStaleRaceOrdersToCancel(
   config = DEFAULT_RISK_CONFIG,
   cancelAllOpenBuys = false,
   contractsBySymbol = new Map(),
+  positionsBySymbol = new Map(),
 ) {
-  const maxAgeMs = config.staleOrderMaxAgeMs ?? DEFAULT_RISK_CONFIG.staleOrderMaxAgeMs;
-  const driftRefreshAgeMs = 3 * 60_000;
+  const maxBuyAgeMs = config.staleOrderMaxAgeMs ?? DEFAULT_RISK_CONFIG.staleOrderMaxAgeMs;
+  const maxSellAgeMs = config.staleSellUnwindMaxAgeMs ?? DEFAULT_RISK_CONFIG.staleSellUnwindMaxAgeMs ?? 45 * 60_000;
+  const driftRefreshAgeMs = 2 * 60_000;
   const stale = [];
   for (const order of openOrders ?? []) {
     if (isProtectedBindOrder(order)) continue;
@@ -211,7 +229,46 @@ export function selectStaleRaceOrdersToCancel(
     const ts = Date.parse(order.accepted_at || order.updated_at || '');
     const ageMs = Number.isFinite(ts) ? Math.max(0, nowMs - ts) : 0;
     const contract = contractsBySymbol?.get?.(order.symbol);
+    const pos = positionsBySymbol?.get?.(order.symbol);
     const limitPx = Number(order.limit_price ?? 0);
+
+    if (order.side === 'sell') {
+      // Patient maker sell unwind: keep resting in queue unless mid/patient-floor is above our limit + max(0.2c, inc) or 45m timeout
+      const inc = contract?.priceIncrement ?? pos?.priceIncrement ?? 0.001;
+      const resolutionMs = parseContractResolutionMs({
+        gammaEndDate: contract?.endsAtMs,
+        instrumentExpiration: pos?.expiration,
+        eventId: contract?.eventId || pos?.eventId,
+        symbol: order.symbol,
+      });
+      const isFarDated = Number.isFinite(resolutionMs) && resolutionMs > FAR_DATED_UNWIND_CUTOFF_MS;
+      const liveBid = contract?.book?.bestBid ?? Number(pos?.markPrice ?? 0);
+      const fairMid = contract?.book?.mid ?? liveBid;
+      const rawPatientTarget = Math.max(
+        liveBid > 0 ? liveBid : 0,
+        isFarDated && pos?.avgCost > 0 ? pos.avgCost - 0.004 : 0,
+        fairMid > 0 ? fairMid - 0.002 : 0,
+      );
+      const patientTargetPx =
+        rawPatientTarget > 0
+          ? formatTickLimitPrice(Math.min(1 - inc, Math.max(inc, rawPatientTarget)), inc, 'nearest').price
+          : 0;
+      const underpricedSell =
+        limitPx > 0 && patientTargetPx > 0 && patientTargetPx >= limitPx + Math.max(0.002, inc) - 1e-9;
+      if (underpricedSell || ageMs >= maxSellAgeMs) {
+        assertSafeToCancelRaceOrder(order);
+        stale.push({
+          id: order.id,
+          client_order_id: cid,
+          symbol: order.symbol,
+          side: order.side,
+          ageSec: Math.round(ageMs / 1000),
+          reason: underpricedSell ? 'sell_reprice_to_patient_maker_floor' : 'stale_45m_sell_refresh',
+        });
+      }
+      continue;
+    }
+
     const driftedBehindBid =
       order.side === 'buy' &&
       ageMs >= driftRefreshAgeMs &&
@@ -219,7 +276,40 @@ export function selectStaleRaceOrdersToCancel(
       contract?.book?.bestBid &&
       contract.book.bestBid - limitPx >= 0.004;
 
-    if ((cancelAllOpenBuys && order.side === 'buy') || ageMs >= maxAgeMs || driftedBehindBid) {
+    // v4.2 Live Resting Buy Protection: immediately pull any resting buy order that violates the <=Jan-4 horizon,
+    // pre-contest-close freeze, or whose underlying 1.2c L2 bid support drops below $2,800 (preventing air-pocket fills!)
+    let violatesHorizonOrDepth = false;
+    let guardPullReason = '';
+    if (order.side === 'buy') {
+      const orderEndMs = parseContractResolutionMs({
+        gammaEndDate: contract?.endsAtMs,
+        eventId: contract?.eventId,
+        symbol: order.symbol,
+      });
+      if (Number.isFinite(orderEndMs) && orderEndMs > Date.parse('2027-01-04T12:00:00Z')) {
+        violatesHorizonOrDepth = true;
+        guardPullReason = 'far_dated_buy_cancel';
+      } else if (
+        nowMs >= PRE_CONTEST_CLOSE_FREEZE_MS &&
+        (!Number.isFinite(orderEndMs) || orderEndMs > PRE_CLOSE_SETTLEMENT_DEADLINE_MS)
+      ) {
+        violatesHorizonOrDepth = true;
+        guardPullReason = 'pre_close_freeze_cancel';
+      } else if (contract?.book?.bids && limitPx > 0) {
+        const liveSupportUsd = computeCumulativeBidSupportUsd(
+          contract.book.bids,
+          limitPx,
+          config.l2BidSupportBand ?? DEFAULT_RISK_CONFIG.l2BidSupportBand,
+        );
+        const minPullSupport = (config.minL2BidSupportUsd ?? DEFAULT_RISK_CONFIG.minL2BidSupportUsd) * 0.80;
+        if (liveSupportUsd < minPullSupport) {
+          violatesHorizonOrDepth = true;
+          guardPullReason = 'thin_l2_support_pull';
+        }
+      }
+    }
+
+    if (cancelAllOpenBuys || violatesHorizonOrDepth || ageMs >= maxBuyAgeMs || driftedBehindBid) {
       assertSafeToCancelRaceOrder(order);
       stale.push({
         id: order.id,
@@ -227,7 +317,13 @@ export function selectStaleRaceOrdersToCancel(
         symbol: order.symbol,
         side: order.side,
         ageSec: Math.round(ageMs / 1000),
-        reason: cancelAllOpenBuys ? 'entry_pause' : driftedBehindBid ? 'price_drift_refresh' : 'stale_15m_timeout',
+        reason: cancelAllOpenBuys
+          ? 'entry_pause'
+          : violatesHorizonOrDepth
+            ? guardPullReason
+            : driftedBehindBid
+              ? 'price_drift_refresh'
+              : 'stale_buy_timeout',
       });
     }
   }
@@ -292,7 +388,22 @@ export function computeFairDriftEquity(markAtBidEquity, positionsBySymbol, contr
         : entrySpread;
 
     const effectiveSpread = Math.min(currentSpread, entrySpread);
-    spreadAdjustment += pos.qty * Math.max(0, effectiveSpread) * 0.85;
+    let perShareAdj = Math.max(0, effectiveSpread) * 0.85;
+
+    // v4.2 Air-Pocket Bid Neutralization: when an external CLOB book temporarily loses top bids (`currentSpread > 0.025`)
+    // while `bestAsk` remains intact, anchor fair valuation to `min(avgCost, bestAsk - 0.015)` so empty bid pockets
+    // never false-trip a UTC daily halt, while reflecting 100% of any genuine downward ask repricing!
+    if (contract?.book && currentSpread > 0.025 && contract.book.bestAsk > contract.book.bestBid) {
+      const markBase = pos.markPrice > 0 ? pos.markPrice : contract.book.bestBid;
+      const costCap = pos.avgCost > 0 ? pos.avgCost : contract.book.bestAsk;
+      const askAnchoredFair = Math.max(
+        markBase,
+        Math.min(costCap, contract.book.bestAsk - 0.015),
+      );
+      perShareAdj = Math.max(perShareAdj, askAnchoredFair - markBase);
+    }
+
+    spreadAdjustment += pos.qty * perShareAdj;
   }
   return markAtBidEquity + spreadAdjustment;
 }
@@ -327,10 +438,12 @@ export function evaluateUtcDailySplitGuard(
     config.utcDailyHardMarkStopPct ??
     DEFAULT_RISK_CONFIG.utcDailyHardFairStopPct;
 
-  // Auto-clear legacy artificial v4.0 mark-at-bid stop (`utc_daily_hard_mark_stop`) when fairDriftEquity is healthy!
+  // Auto-clear legacy mark-at-bid or temporary air-pocket stops when true ask-anchored fairDriftEquity recovers well above pause floor!
+  const priorHalt = String(botState.haltReason ?? '');
   if (
-    String(botState.haltReason ?? '').includes('utc_daily_hard_mark_stop') &&
-    dayFairReturn > hardFairStopPct
+    (priorHalt.includes('utc_daily_hard_mark_stop') && dayFairReturn > hardFairStopPct) ||
+    ((priorHalt.includes('utc_daily_hard_fair_drift_stop') || priorHalt.includes('utc_entry_pause_only')) &&
+      dayFairReturn > entryPausePct + 0.0025)
   ) {
     botState.haltedForUtcDay = false;
     botState.pausedNewEntriesForUtcDay = false;
@@ -461,7 +574,22 @@ export function evaluateProtectiveStops({
     const bestBid = contract?.book?.bestBid ?? pos.markPrice;
     const midPrice = contract?.book?.mid ?? bestBid;
     const currentSpread = contract?.book ? Math.max(0, contract.book.bestAsk - contract.book.bestBid) : 0;
-    const limitExit = bestBid > 0 ? formatTickLimitPrice(bestBid, contract?.priceIncrement ?? 0.001, 'floor') : null;
+    const limitExit = bestBid > 0 ? formatTickLimitPrice(bestBid, contract?.priceIncrement ?? pos.priceIncrement ?? 0.001, 'floor') : null;
+
+    const resolutionMs = parseContractResolutionMs({
+      gammaEndDate: contract?.endsAtMs,
+      instrumentExpiration: pos.expiration,
+      eventId: contract?.eventId || pos.eventId,
+      symbol,
+    });
+    const isFarDated = Number.isFinite(resolutionMs) && resolutionMs > FAR_DATED_UNWIND_CUTOFF_MS;
+    const bestAsk = contract?.book?.bestAsk ?? 0;
+    const genuineAskCollapse = bestAsk > 0 && bestAsk < 0.65;
+    // Far-dated (> 2027-01-05) legacy holdings are unwound patiently by evaluateAlphaExits passive maker sells,
+    // NEVER dumped into a thin wide air-pocket bid unless genuine ask collapse (< 0.65)!
+    if (isFarDated && !genuineAskCollapse && !profitHarvestMode) {
+      continue;
+    }
 
     const meta = botState.positionsMeta?.[symbol] ?? {};
     const costRef = Number(meta.entryPrice || pos.avgCost || 0);
@@ -703,27 +831,52 @@ export function allocateRiskBudgetedEntries({
     if (symbolsWithOpenBuy.has(sig.symbol)) continue;
     if (isSymbolInOrderBackoff(botState, sig.symbol, nowMs)) continue;
 
+    // v4.2 Hard Horizon & Pre-Contest-Close Guard on directional entries
+    const resolvedEndMs = parseContractResolutionMs({
+      gammaEndDate: sig.endsAtMs ?? contract.endsAtMs,
+      eventId: contract.eventId,
+      symbol: contract.symbol,
+    });
+    const maxAllowedResMs = sig.pillar === 'B_CONVERGENCE_CARRY'
+      ? (config.pillarBMaxResolutionMs ?? PILLAR_B_MAX_RESOLUTION_MS)
+      : Date.parse('2027-01-04T12:00:00Z');
+    if (!Number.isFinite(resolvedEndMs) || resolvedEndMs > maxAllowedResMs) continue;
+    if (nowMs >= PRE_CONTEST_CLOSE_FREEZE_MS && resolvedEndMs > PRE_CLOSE_SETTLEMENT_DEADLINE_MS) continue;
+
     const heldPos = positionsBySymbol.get(sig.symbol);
     const sigGroup = sig.correlationGroupId || sigMarketKey;
-    // Block opposite-leg or same neg_risk_group_id stacking, and cap distinct contracts per topic
     if ((isAlreadyHeldMarket || activeCorrelationGroups.has(sigGroup)) && !heldPos) continue;
     if (!curTopicSyms.has(sig.symbol) && curTopicSyms.size >= maxContractsPerTopic) continue;
     if (roomOnTopicUsd < minOrderUsd) continue;
+
+    const unitLimitPrice = Number(sig.limitPrice ?? contract.book.bestAsk);
+    const minL2SupportUsd = config.minL2BidSupportUsd ?? DEFAULT_RISK_CONFIG.minL2BidSupportUsd;
+    const l2SupportMult = config.l2BidSupportMultiplier ?? DEFAULT_RISK_CONFIG.l2BidSupportMultiplier;
+    const l2SupportBand = config.l2BidSupportBand ?? DEFAULT_RISK_CONFIG.l2BidSupportBand;
+    const l2BidSupportUsd = computeCumulativeBidSupportUsd(contract.book.bids, unitLimitPrice, l2SupportBand);
+    if (l2BidSupportUsd < minL2SupportUsd) continue;
+    const maxDepthSafeUsd = l2BidSupportUsd / l2SupportMult;
 
     const perContractLimitUsd = sig.pillar === 'C_IMBALANCE_MOMENTUM'
       ? Math.min(maxPerContractUsd, maxPillarCUsd)
       : maxPerContractUsd;
     const existingValue = (heldPos?.qty ?? 0) * contract.book.mid;
     const roomOnContract = Math.max(0, perContractLimitUsd - existingValue);
-    const allocUsd = Math.min(sig.targetUsd, sliceMaxUsd, roomOnContract, roomOnTopicUsd, deployableCash, cycleBudgetUsd);
+    const allocUsd = Math.min(sig.targetUsd, sliceMaxUsd, maxDepthSafeUsd, roomOnContract, roomOnTopicUsd, deployableCash, cycleBudgetUsd);
     if (allocUsd < minOrderUsd) continue;
 
-    const unitLimitPrice = Number(sig.limitPrice ?? contract.book.bestAsk);
     const fmtShares = formatOrderQty(allocUsd / unitLimitPrice, contract.qtyIncrement, contract.minQty);
     if (!fmtShares) continue;
 
     const finalEstUsd = fmtShares.qty * unitLimitPrice;
-    if (finalEstUsd < minOrderUsd || finalEstUsd > deployableCash || finalEstUsd > cycleBudgetUsd) continue;
+    if (
+      finalEstUsd < minOrderUsd ||
+      finalEstUsd > deployableCash ||
+      finalEstUsd > cycleBudgetUsd ||
+      l2BidSupportUsd + 1e-6 < Math.max(minL2SupportUsd, l2SupportMult * finalEstUsd)
+    ) {
+      continue;
+    }
 
     approvedOrders.push({
       pillar: sig.pillar,
